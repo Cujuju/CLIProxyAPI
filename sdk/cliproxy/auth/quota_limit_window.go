@@ -23,6 +23,8 @@ type QuotaWindow struct {
 	Duration time.Duration
 	// UsedPercent is 0-100; nil when unknown.
 	UsedPercent *float64
+	// ObservedAt is when this window's reading was taken; zero when unknown.
+	ObservedAt time.Time
 	// ResetsAt is when the window resets; zero when unknown.
 	ResetsAt time.Time
 	// Status is the upstream window status ("allowed", "allowed_warning",

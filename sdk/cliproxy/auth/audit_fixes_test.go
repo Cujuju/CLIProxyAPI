@@ -32,17 +32,30 @@ func TestObserveQuotaLookupWindowsConsecutivePartialsPreserveBlocker(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.ObserveQuotaLookupWindows(context.Background(), auth.ID, auth.Quota.LookupWindows, now, nil); err != nil {
+		t.Fatal(err)
+	}
 	partial := []QuotaWindow{
 		{Key: "five_hour", UsedPercent: &low, ResetsAt: now.Add(5 * time.Hour), Status: QuotaWindowStatusAllowed},
 	}
 	// Two consecutive partial lookups omitting seven_day must neither erase seven_day nor lift cooldown.
 	for i := 1; i <= 2; i++ {
-		if _, errObs := m.ObserveQuotaLookupWindows(context.Background(), auth.ID, partial, now.Add(time.Duration(i)*time.Second), nil); errObs != nil {
+		lookedUpAt := now.Add(time.Duration(i) * time.Second)
+		if _, errObs := m.ObserveQuotaLookupWindows(context.Background(), auth.ID, partial, lookedUpAt, nil); errObs != nil {
 			t.Fatalf("lookup %d: %v", i, errObs)
 		}
 		got, _ := m.GetByID(auth.ID)
 		if !got.Quota.Exceeded {
 			t.Fatalf("lookup %d lifted cooldown despite omitted seven_day blocker", i)
+		}
+		observed := make(map[string]time.Time)
+		for _, window := range QuotaWindows(got, lookedUpAt) {
+			observed[window.Key] = window.ObservedAt
+		}
+		for key, want := range map[string]time.Time{"seven_day": now, "five_hour": lookedUpAt} {
+			if !observed[key].Equal(want) {
+				t.Errorf("lookup %d: %s ObservedAt = %v, want %v", i, key, observed[key], want)
+			}
 		}
 	}
 }

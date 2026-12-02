@@ -77,6 +77,34 @@ func TestQuotaLookupWindowRoutingParity(t *testing.T) {
 	}
 }
 
+func TestMergeQuotaWindowsObservedAt(t *testing.T) {
+	lookedUpAt := time.Unix(2_000_000_000, 0)
+	observedAt := lookedUpAt.Add(time.Minute)
+	reset := observedAt.Add(time.Hour)
+	low, high := 40.0, 50.0
+	response := []QuotaWindow{
+		{Key: "response_only", UsedPercent: &low},
+		{Key: "floored", UsedPercent: &low, ResetsAt: reset},
+		{Key: "increased", UsedPercent: &high, ResetsAt: reset},
+	}
+	lookup := []QuotaWindow{
+		{Key: "lookup_only", UsedPercent: &high},
+		{Key: "floored", UsedPercent: &high, ResetsAt: reset},
+		{Key: "increased", UsedPercent: &low, ResetsAt: reset},
+	}
+	got := map[string]time.Time{}
+	for _, window := range mergeQuotaWindows(response, observedAt, lookup, lookedUpAt) {
+		got[window.Key] = window.ObservedAt
+	}
+	want := map[string]time.Time{
+		"response_only": observedAt, "lookup_only": lookedUpAt,
+		"floored": lookedUpAt, "increased": observedAt,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("ObservedAt by window = %v, want %v", got, want)
+	}
+}
+
 func TestQuotaWindowsMergeClaude(t *testing.T) {
 	now := time.Date(2026, time.October, 31, 12, 0, 0, 0, time.UTC)
 	reset := now.Add(time.Hour)

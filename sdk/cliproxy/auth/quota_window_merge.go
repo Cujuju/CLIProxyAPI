@@ -12,19 +12,29 @@ const quotaResetPrecision = time.Second
 func mergeQuotaWindows(response []QuotaWindow, observedAt time.Time, lookup []QuotaWindow, lookedUpAt time.Time) []QuotaWindow {
 	lookupNewer := lookedUpAt.After(observedAt)
 	older, newer := lookup, response
+	olderAt, newerAt := lookedUpAt, observedAt
 	if lookupNewer {
 		older, newer = response, lookup
+		olderAt, newerAt = observedAt, lookedUpAt
 	}
 	byKey := make(map[string]QuotaWindow, len(older)+len(newer))
+	// Windows without an observation time inherit their source snapshot's time.
 	for _, window := range older {
+		if window.ObservedAt.IsZero() {
+			window.ObservedAt = olderAt
+		}
 		byKey[window.Key] = window
 	}
 	for _, window := range newer {
+		if window.ObservedAt.IsZero() {
+			window.ObservedAt = newerAt
+		}
 		if previous, ok := byKey[window.Key]; ok && !lookupNewer &&
 			window.UsedPercent != nil && previous.UsedPercent != nil &&
 			sameQuotaPeriod(window, previous) && *previous.UsedPercent > *window.UsedPercent {
 			percent := *previous.UsedPercent
 			window.UsedPercent = &percent
+			window.ObservedAt = previous.ObservedAt
 		}
 		byKey[window.Key] = window
 	}
