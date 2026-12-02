@@ -10,13 +10,14 @@ import (
 )
 
 type capabilityRecord struct {
-	id       string
-	path     string
-	version  string
-	priority int
-	meta     pluginapi.Metadata
-	plugin   pluginapi.Plugin
-	loaded   *loadedPlugin
+	id          string
+	path        string
+	version     string
+	priority    int
+	configError string
+	meta        pluginapi.Metadata
+	plugin      pluginapi.Plugin
+	loaded      *loadedPlugin
 }
 
 type Snapshot struct {
@@ -30,6 +31,7 @@ type Snapshot struct {
 type RegisteredPluginInfo struct {
 	ID                   string
 	Priority             int
+	ConfigError          string
 	Metadata             pluginapi.Metadata
 	SupportsOAuth        bool
 	OAuthProvider        string
@@ -114,6 +116,7 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 		out = append(out, RegisteredPluginInfo{
 			ID:                   record.id,
 			Priority:             record.priority,
+			ConfigError:          record.configError,
 			Metadata:             clonePluginMetadata(record.meta),
 			SupportsOAuth:        hasOAuth,
 			OAuthProvider:        oauthProvider,

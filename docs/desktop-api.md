@@ -69,6 +69,13 @@ counted.
   `-parent-pid` monitoring to `parent_pid`, and replies
   `200 {"status":"claimed","parent_pid":12345}`.
 
+## GET /plugins
+
+In v8, a registered plugin's entry includes `config_error` when a reload
+rejects the new configuration or fails and restores the previous one. The
+previous configuration stays in effect. The field contains the raw error
+message and disappears on the next accepted configuration.
+
 ## Routing
 
 - `routing.strategy: soonest-reset` (aliases `soonestreset`, `sr`): each new

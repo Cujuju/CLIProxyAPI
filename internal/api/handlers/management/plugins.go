@@ -30,6 +30,7 @@ type pluginListEntry struct {
 	Configured           bool                           `json:"configured"`
 	Registered           bool                           `json:"registered"`
 	Priority             *int                           `json:"priority,omitempty"`
+	ConfigError          string                         `json:"config_error,omitempty"`
 	Enabled              bool                           `json:"enabled"`
 	EffectiveEnabled     bool                           `json:"effective_enabled"`
 	SupportsOAuth        bool                           `json:"supports_oauth"`
@@ -134,9 +135,10 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 			entry.ID = htmlsanitize.String(info.ID)
 			entry.Registered = true
 			if v8Request {
-				// Expose runtime snapshot priority on v8; the deprecated v0 route keeps its frozen response shape.
+				// Expose runtime snapshot priority and config errors on v8; the deprecated v0 route keeps its frozen response shape.
 				priority := info.Priority
 				entry.Priority = &priority
+				entry.ConfigError = info.ConfigError
 			}
 			entry.SupportsOAuth = info.SupportsOAuth
 			entry.OAuthProvider = htmlsanitize.String(info.OAuthProvider)

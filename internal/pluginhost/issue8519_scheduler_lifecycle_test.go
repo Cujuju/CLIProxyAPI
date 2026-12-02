@@ -63,6 +63,7 @@ func registerCloseOnceCleanup(t *testing.T, ch chan struct{}) func() {
 }
 
 func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *testing.T) {
+	var acceptReconfigure atomic.Bool
 	var logBuf bytes.Buffer
 	prevOut := log.StandardLogger().Out
 	prevLevel := log.GetLevel()
@@ -78,6 +79,9 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 		case pluginabi.MethodPluginRegister:
 			return lifecycleRegistrationResult(schedulerAndManagementTestPlugin("alpha"))
 		case pluginabi.MethodPluginReconfigure:
+			if acceptReconfigure.Load() {
+				return lifecycleRegistrationResult(schedulerAndManagementTestPlugin("alpha"))
+			}
 			return marshalRPCError("reconfigure_rejected", "setting requires restart"), nil
 		case pluginabi.MethodSchedulerPick:
 			return marshalRPCResult(pluginapi.SchedulerPickResponse{Handled: true, AuthID: "auth-1"})
@@ -116,6 +120,9 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 	if !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
 		t.Fatal("plugin alpha was dropped from active snapshot after rejected reconfigure")
 	}
+	if infos := h.RegisteredPlugins(); len(infos) != 1 || !strings.Contains(infos[0].ConfigError, "setting requires restart") {
+		t.Fatalf("registered plugins after rejection = %#v, want the restart error", infos)
+	}
 	records := h.activeRecords()
 	if len(records) != 1 || records[0].priority != 0 {
 		t.Fatalf("active records after rejected reconfigure = %#v, want single record preserving priority 0", records)
@@ -135,6 +142,12 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 	}
 	if strings.Contains(logBuf.String(), "returned invalid metadata or no capabilities") {
 		t.Fatalf("logs unexpectedly contained invalid metadata warning on rejected reconfigure: %s", logBuf.String())
+	}
+
+	acceptReconfigure.Store(true)
+	h.ApplyConfig(context.Background(), cfg2)
+	if infos := h.RegisteredPlugins(); len(infos) != 1 || infos[0].ConfigError != "" {
+		t.Fatalf("registered plugins after accepted reconfigure = %#v, want an empty config error", infos)
 	}
 }
 
@@ -202,6 +215,9 @@ func TestHostApplyConfigReconfigurePostAcceptFailureRequiresRollback(t *testing.
 
 		if !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
 			t.Fatal("plugin alpha was not restored after successful rollback reconfigure")
+		}
+		if infos := h.RegisteredPlugins(); len(infos) != 1 || !strings.Contains(infos[0].ConfigError, "post-accept identifier query failed") {
+			t.Fatalf("registered plugins after rollback = %#v, want the identifier error", infos)
 		}
 		mu.Lock()
 		gotReconfigures := len(reconfigureYAMLs)
