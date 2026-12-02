@@ -42,6 +42,16 @@ type responseHeadersHolder struct {
 
 var responseHeadersSequence atomic.Uint64
 
+// ResponseHeaderStamp orders wire receipts even when the clock returns the same time.
+type ResponseHeaderStamp struct {
+	At       time.Time
+	Sequence uint64
+}
+
+func StampResponseHeaders() ResponseHeaderStamp {
+	return ResponseHeaderStamp{At: time.Now(), Sequence: responseHeadersSequence.Add(1)}
+}
+
 // ResponseHeadersReceipt pairs an incoming batch with the complete headers for its attempt.
 type ResponseHeadersReceipt struct {
 	Batch, Headers http.Header
@@ -128,18 +138,18 @@ func SetResponseStatus(ctx context.Context, status int) {
 }
 
 func SetResponseHeaders(ctx context.Context, headers http.Header) {
-	recordResponseHeaders(ctx, headers, false)
+	recordResponseHeaders(ctx, headers, headers, false, ResponseHeaderStamp{})
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
 // such as quota metadata delivered in a websocket event.
 func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if len(headers) != 0 {
-		recordResponseHeaders(ctx, headers, true)
+		recordResponseHeaders(ctx, headers, headers, true, ResponseHeaderStamp{})
 	}
 }
 
-func recordResponseHeaders(ctx context.Context, headers http.Header, merge bool) {
+func recordResponseHeaders(ctx context.Context, headers, batch http.Header, merge bool, stamp ResponseHeaderStamp) {
 	if ctx == nil {
 		return
 	}
@@ -149,8 +159,10 @@ func recordResponseHeaders(ctx context.Context, headers http.Header, merge bool)
 	}
 	observer, _ := ctx.Value(responseHeadersObserverKey{}).(func(ResponseHeadersReceipt))
 	holder.mu.Lock()
-	sequence := responseHeadersSequence.Add(1)
-	holder.receivedAt = time.Now()
+	if stamp.At.IsZero() {
+		stamp = StampResponseHeaders()
+	}
+	holder.receivedAt = stamp.At
 	if merge {
 		if holder.headers == nil {
 			holder.headers = make(http.Header, len(headers))
@@ -167,7 +179,7 @@ func recordResponseHeaders(ctx context.Context, headers http.Header, merge bool)
 		holder.mu.Unlock()
 		return
 	}
-	receipt := ResponseHeadersReceipt{Batch: cloneHTTPHeader(headers), ReceivedAt: holder.receivedAt, Sequence: sequence}
+	receipt := ResponseHeadersReceipt{Batch: cloneHTTPHeader(batch), ReceivedAt: stamp.At, Sequence: stamp.Sequence}
 	receipt.Headers = receipt.Batch
 	if merge {
 		receipt.Headers = cloneHTTPHeader(holder.headers)

@@ -32,7 +32,7 @@ func (m *Manager) observeAttemptHeaders(ctx, streamRequestCtx context.Context, a
 		changed := false
 		recorded := false
 		if current != nil && !isStaleExecutionResult(stamp, current) {
-			recorded = observesQuota && streamRequestCtx != nil
+			recorded = observesQuota && streamRequestCtx != nil && !receipt.IsRawOnly()
 			if current.CredentialVersion == stamp.CredentialVersion && sameRateLimitCredential(current, auth) {
 				changed = current.observeRateLimitHeaders(receipt)
 			}
