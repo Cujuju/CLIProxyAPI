@@ -100,12 +100,15 @@ func QuotaWindows(auth *Auth, now time.Time) []QuotaWindow {
 	var windows []QuotaWindow
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "claude", "codex":
+		response := signalWindows(auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt)
+		setQuotaWindowsObservedAt(response, auth.Quota.ObservedAt)
 		lookup := cloneQuotaWindows(auth.Quota.LookupWindows)
 		if len(lookup) == 0 {
 			lookup = signalWindows(auth.Provider, auth.Quota.LookupSignals, auth.Quota.LookedUpAt)
+			setQuotaWindowsObservedAt(lookup, auth.Quota.LookedUpAt)
 		}
 		windows = mergeQuotaWindows(
-			signalWindows(auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt), auth.Quota.ObservedAt,
+			response, auth.Quota.ObservedAt,
 			lookup, auth.Quota.LookedUpAt,
 		)
 	case "devin":
@@ -116,6 +119,12 @@ func QuotaWindows(auth *Auth, now time.Time) []QuotaWindow {
 	}
 	sortQuotaWindows(windows)
 	return windows
+}
+
+func setQuotaWindowsObservedAt(windows []QuotaWindow, at time.Time) {
+	for i := range windows {
+		windows[i].ObservedAt = at
+	}
 }
 
 func sortQuotaWindows(windows []QuotaWindow) {

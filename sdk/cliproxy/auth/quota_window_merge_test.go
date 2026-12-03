@@ -53,6 +53,7 @@ func TestQuotaLookupWindowRoutingParity(t *testing.T) {
 				}
 				normalized := legacy.Clone()
 				normalized.Quota.LookupWindows = signalWindows(tc.provider, lookup, now)
+				setQuotaWindowsObservedAt(normalized.Quota.LookupWindows, now)
 				normalized.Quota.LookupSignals = nil
 
 				wantWindows := QuotaWindows(legacy, now)
@@ -92,6 +93,9 @@ func TestMergeQuotaWindowsObservedAt(t *testing.T) {
 		{Key: "floored", UsedPercent: &high, ResetsAt: reset},
 		{Key: "increased", UsedPercent: &low, ResetsAt: reset},
 	}
+	setQuotaWindowsObservedAt(response, observedAt)
+	setQuotaWindowsObservedAt(lookup, lookedUpAt)
+	lookup = append(lookup, QuotaWindow{Key: "undated", UsedPercent: &high})
 	got := map[string]time.Time{}
 	for _, window := range mergeQuotaWindows(response, observedAt, lookup, lookedUpAt) {
 		got[window.Key] = window.ObservedAt
@@ -99,6 +103,7 @@ func TestMergeQuotaWindowsObservedAt(t *testing.T) {
 	want := map[string]time.Time{
 		"response_only": observedAt, "lookup_only": lookedUpAt,
 		"floored": lookedUpAt, "increased": observedAt,
+		"undated": {},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("ObservedAt by window = %v, want %v", got, want)

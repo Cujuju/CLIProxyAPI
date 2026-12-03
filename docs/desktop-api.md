@@ -231,8 +231,10 @@ The legacy setting name is retained for existing configurations.
   `observed_at` is the newest snapshot time and can be newer than every
   window's. A spent window that a partial lookup omits keeps its earlier time.
   When a lookup's higher `used_percent` is kept over a newer header for the
-  same period, the window carries the lookup's time. `null` (e.g. Devin)
-  means unknown: use the credential's `observed_at`.
+  same period, the window carries the lookup's time. `null` means unknown:
+  Devin windows, or a spent Claude or Codex window carried over from a
+  cooldown that recorded no time. For Devin, use the credential's
+  `observed_at`; for Claude and Codex it may be newer than the reading.
   An unstarted `on_use` window has `resets_at: null`. Codex and Antigravity
   can report a reset a full window away before the window starts. Credentials
   without reported windows return `[]`.

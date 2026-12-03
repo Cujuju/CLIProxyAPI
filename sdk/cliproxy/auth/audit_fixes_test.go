@@ -60,6 +60,21 @@ func TestObserveQuotaLookupWindowsConsecutivePartialsPreserveBlocker(t *testing.
 	}
 }
 
+func TestObserveQuotaLookupWindowsUndatedCooldownBlocker(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	registerCapabilityTestAuth(t, m, &Auth{ID: "codex", Provider: "codex", Quota: QuotaState{
+		Exceeded: true, Reason: credentialQuotaReason, NextRecoverAt: time.Now().Add(time.Hour),
+		cooldownSignals: map[string]string{"X-Codex-Secondary-Used-Percent": "100"},
+	}})
+	partial := []QuotaWindow{{Key: "primary", UsedPercent: new(10.0)}}
+	if _, err := m.ObserveQuotaLookupWindows(t.Context(), "codex", partial, time.Now().Add(2*time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	if at := windowByKey(t, m.auths["codex"], "secondary").ObservedAt; !at.IsZero() {
+		t.Errorf("carried secondary ObservedAt = %v, want zero", at)
+	}
+}
+
 func TestPoolQuotaLimitCombinesCredentialRetryAfterWithRegisteredModel(t *testing.T) {
 	const model = "claude-audit-test-model"
 	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
