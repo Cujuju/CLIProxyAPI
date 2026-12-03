@@ -22,6 +22,8 @@ type pluginListResponse struct {
 	PluginsEnabled bool              `json:"plugins_enabled"`
 	PluginsDir     string            `json:"plugins_dir"`
 	Plugins        []pluginListEntry `json:"plugins"`
+
+	ConfigGeneration *uint64 `json:"config_generation,omitempty"`
 }
 
 type pluginListEntry struct {
@@ -129,7 +131,12 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		entries[id] = entry
 	}
 	v8Request := isManagementV8PluginsRequest(c)
+	var configGeneration *uint64
 	if host != nil {
+		if v8Request {
+			// Read the generation before the records so it cannot advertise newer outcomes than the listing.
+			configGeneration = new(host.ConfigGeneration())
+		}
 		for _, info := range host.RegisteredPlugins() {
 			entry := entries[info.ID]
 			entry.ID = htmlsanitize.String(info.ID)
@@ -176,6 +183,8 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		PluginsEnabled: pluginsEnabled,
 		PluginsDir:     htmlsanitize.String(pluginsDir),
 		Plugins:        out,
+
+		ConfigGeneration: configGeneration,
 	})
 }
 

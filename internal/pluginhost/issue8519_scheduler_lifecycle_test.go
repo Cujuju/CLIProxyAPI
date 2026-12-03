@@ -101,7 +101,11 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 	pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0")
 
 	cfg1 := versionedPluginHostConfig(t, pluginsDir, "1.0.0")
+	generation := h.ConfigGeneration()
 	h.ApplyConfig(context.Background(), cfg1)
+	if got := h.ConfigGeneration(); got != generation+1 {
+		t.Fatalf("config generation after registration = %d, want %d", got, generation+1)
+	}
 	h.RegisterManagementRoutes(context.Background(), nil)
 
 	resp, handled, errPick := h.PickAuth(context.Background(), schedulerRequest("auth-1", "auth-2"))
@@ -115,7 +119,9 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 	item.Priority = 42
 	cfg2.Plugins.Configs["alpha"] = item
 	h.ApplyConfig(context.Background(), cfg2)
-	h.RegisterManagementRoutes(context.Background(), nil)
+	if got := h.ConfigGeneration(); got != generation+2 {
+		t.Fatalf("config generation after rejected reconfigure = %d, want %d", got, generation+2)
+	}
 
 	if !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
 		t.Fatal("plugin alpha was dropped from active snapshot after rejected reconfigure")
@@ -123,6 +129,7 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 	if infos := h.RegisteredPlugins(); len(infos) != 1 || !strings.Contains(infos[0].ConfigError, "setting requires restart") {
 		t.Fatalf("registered plugins after rejection = %#v, want the restart error", infos)
 	}
+	h.RegisterManagementRoutes(context.Background(), nil)
 	records := h.activeRecords()
 	if len(records) != 1 || records[0].priority != 0 {
 		t.Fatalf("active records after rejected reconfigure = %#v, want single record preserving priority 0", records)
@@ -146,6 +153,9 @@ func TestHostApplyConfigRejectedReconfigurePreservesPreviousCapabilities(t *test
 
 	acceptReconfigure.Store(true)
 	h.ApplyConfig(context.Background(), cfg2)
+	if got := h.ConfigGeneration(); got != generation+3 {
+		t.Fatalf("config generation after accepted reconfigure = %d, want %d", got, generation+3)
+	}
 	if infos := h.RegisteredPlugins(); len(infos) != 1 || infos[0].ConfigError != "" {
 		t.Fatalf("registered plugins after accepted reconfigure = %#v, want an empty config error", infos)
 	}

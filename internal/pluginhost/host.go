@@ -113,6 +113,7 @@ type Host struct {
 	schedulerReloadWaitTimeout time.Duration
 	maxPendingUsageRecords     int
 	snapshot                   atomic.Value
+	configGeneration           atomic.Uint64
 	// loadCleanupDoneHook, set by tests, runs after a late load cleanup dropped its load token.
 	loadCleanupDoneHook func()
 	// usageDrainWaitHook, set by tests, runs when beginUsageReplacement waits for admitted usage calls to drain.
@@ -268,6 +269,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		h.snapshot.Store(emptySnapshot())
 		h.mu.Unlock()
 		h.refreshThinkingProviders(nil)
+		h.configGeneration.Add(1)
 		return
 	}
 
@@ -520,6 +522,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			log.Warnf("pluginhost: failed to clean old plugin files: %v", errCleanup)
 		}
 	}
+	h.configGeneration.Add(1)
 }
 
 func (h *Host) registerHostCallbackInstance(pluginID string, instance *hostCallbackInstance) {

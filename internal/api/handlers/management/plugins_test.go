@@ -315,9 +315,14 @@ func TestListPluginsConfigError(t *testing.T) {
 	for _, version := range []string{"v8", "v0"} {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+version+"/management/plugins", nil))
-		entry := ojson.Parse(rec.Body.String()).Get("plugins.0")
+		response := ojson.Parse(rec.Body.String())
+		entry := response.Get("plugins.0")
 		if rec.Code != http.StatusOK || entry.Get("id").String() != "sample" {
 			t.Fatalf("%s status=%d body=%s", version, rec.Code, rec.Body.String())
+		}
+		generation := response.Get("config_generation")
+		if want := host.ConfigGeneration(); generation.Exists() != (version == "v8") || (generation.Exists() && generation.Uint() != want) {
+			t.Errorf("%s config_generation = %s, want %d on v8 and omitted on v0", version, generation.Raw, want)
 		}
 		got := entry.Get("config_error")
 		if version == "v8" && got.String() != infos[0].ConfigError {

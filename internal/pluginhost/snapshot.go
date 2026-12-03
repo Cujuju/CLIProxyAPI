@@ -86,6 +86,11 @@ func (h *Host) activeRecordsFromSnapshotLocked(snap *Snapshot) []capabilityRecor
 	return out
 }
 
+// ConfigGeneration returns the number of completed plugin config applications.
+func (h *Host) ConfigGeneration() uint64 {
+	return h.configGeneration.Load()
+}
+
 // RegisteredPlugins returns a stable copy of plugin metadata in the current runtime snapshot.
 func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 	records := h.activeRecords()

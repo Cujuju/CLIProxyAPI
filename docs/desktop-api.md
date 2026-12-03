@@ -76,6 +76,10 @@ rejects the new configuration or fails and restores the previous one. The
 previous configuration stays in effect. The field contains the raw error
 message and disappears on the next accepted configuration.
 
+The top-level v8 `config_generation` counter advances after the host publishes
+reload outcomes. Read it before writing `plugins.configs.<id>` to `config.yaml`,
+poll `/plugins` until it changes, then read that plugin's `config_error`.
+
 ## Routing
 
 - `routing.strategy: soonest-reset` (aliases `soonestreset`, `sr`): each new
