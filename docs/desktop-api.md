@@ -79,6 +79,9 @@ message and disappears on the next accepted configuration.
 The top-level v8 `config_generation` counter advances after the host publishes
 reload outcomes. Read it before writing `plugins.configs.<id>` to `config.yaml`,
 poll `/plugins` until it changes, then read that plugin's `config_error`.
+A reload that read `config.yaml` before your write but finishes after it also
+advances the counter, so a write landing during another reload can be
+acknowledged early; the next reload reports its outcome.
 
 ## Routing
 
