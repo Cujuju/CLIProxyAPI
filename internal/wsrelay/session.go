@@ -276,6 +276,7 @@ func (s *session) run(ctx context.Context) {
 			s.cleanup(err)
 			return
 		}
+		msg.receivedAt = time.Now()
 		s.dispatch(msg)
 	}
 }

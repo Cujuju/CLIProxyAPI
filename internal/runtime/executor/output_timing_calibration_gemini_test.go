@@ -29,6 +29,8 @@ type geminiCalibrationCase struct {
 	preamble, tail time.Duration
 	omitTerminal   bool
 	reject         bool
+	batchChunks    bool
+	httpResponse   bool
 }
 
 func TestOutputTimingCalibrationGeminiFamily(t *testing.T) {
@@ -72,11 +74,32 @@ func TestOutputTimingCalibrationGeminiFamily(t *testing.T) {
 					timing := requireCalibrationTiming(t, record, tc.status, tc.chunks)
 					if tc.status == usage.OutputTimingMeasured {
 						requireGeminiCalibrationSpan(t, timing, written, tc)
+						if upstream.format == sdktranslator.FormatGemini {
+							requireGeminiCalibrationTokens(t, timing, tc.chunks)
+						}
 					}
 				})
 			}
 		})
 	}
+}
+
+func TestOutputTimingCalibrationGeminiAIStudioBackpressure(t *testing.T) {
+	upstream := geminiTimingUpstream()
+	upstream.metadata = nil
+	upstream.drainPause = calibrationDelay
+	// Four frames exceed the executor's one buffered send after one chunk is drained.
+	tc := geminiCalibrationCase{chunks: 4, batchChunks: true}
+	record, written := runAIStudioTimingCalibration(t, upstream, tc)
+	timing := requireCalibrationTiming(t, record, usage.OutputTimingMeasured, tc.chunks)
+	requireGeminiCalibrationSpan(t, timing, written, tc)
+	requireGeminiCalibrationTokens(t, timing, tc.chunks)
+}
+
+func TestOutputTimingCalibrationGeminiAIStudioHTTPResponse(t *testing.T) {
+	tc := geminiCalibrationCase{chunks: 1, httpResponse: true}
+	record, _ := runAIStudioTimingCalibration(t, geminiTimingUpstream(), tc)
+	requireCalibrationTiming(t, record, usage.OutputTimingSingleChunk, tc.chunks)
 }
 
 func requireGeminiCalibrationSpan(t *testing.T, timing *usage.OutputTiming, written time.Duration, tc geminiCalibrationCase) {
@@ -94,6 +117,17 @@ func requireGeminiCalibrationSpan(t *testing.T, timing *usage.OutputTiming, writ
 	}
 	if tc.tail > 0 && *timing.UsageMs-*timing.LastOutputMs < calibrationMilliseconds(tc.tail-calibrationTolerance) {
 		t.Errorf("usage tail missing: %s", calibrationTimingSummary(timing))
+	}
+}
+
+func requireGeminiCalibrationTokens(t *testing.T, timing *usage.OutputTiming, chunks int) {
+	t.Helper()
+	want := int64((chunks - 1) * calibrationTokensPerChunk)
+	if timing.FirstOutputTokens == nil || *timing.FirstOutputTokens != calibrationTokensPerChunk ||
+		timing.IntervalTokens == nil || *timing.IntervalTokens != want ||
+		timing.IntervalTokenBasis != usage.OutputTimingBasisCumulativeUsageDelta {
+		t.Errorf("want first output tokens %d and interval tokens %d (%s), got %s",
+			calibrationTokensPerChunk, want, usage.OutputTimingBasisCumulativeUsageDelta, calibrationTimingSummary(timing))
 	}
 }
 
@@ -218,10 +252,13 @@ func executeGeminiCalibration(ctx context.Context, upstream calibrationUpstream,
 		Model: upstream.model, Payload: []byte(upstream.payload),
 	}, cliproxyexecutor.Options{SourceFormat: upstream.format, Stream: true})
 	if result != nil {
+		pause := upstream.drainPause
 		for chunk := range result.Chunks {
 			if chunk.Err != nil {
 				errStream = chunk.Err
 			}
+			time.Sleep(pause)
+			pause = 0
 		}
 	}
 	return errStream
@@ -300,6 +337,10 @@ func serveAIStudioTimingPeer(conn *websocket.Conn, upstream calibrationUpstream,
 	if tc.reject {
 		return 0, write(wsrelay.MessageTypeHTTPResp, map[string]any{"status": http.StatusTooManyRequests})
 	}
+	if tc.httpResponse {
+		const body = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}]}`
+		return 0, write(wsrelay.MessageTypeHTTPResp, map[string]any{"status": http.StatusOK, "body": body})
+	}
 	if errStart := write(wsrelay.MessageTypeStreamStart, map[string]any{"status": http.StatusOK}); errStart != nil {
 		return 0, errStart
 	}
@@ -312,17 +353,27 @@ func serveAIStudioTimingPeer(conn *websocket.Conn, upstream calibrationUpstream,
 		}
 	}
 	time.Sleep(tc.preamble)
+	var batch strings.Builder
 	var first, last time.Time
 	for i := range tc.chunks {
+		frame := upstream.content(i)
+		if tc.batchChunks {
+			batch.WriteString("data: " + frame + "\n\n")
+			continue
+		}
 		if i > 0 {
 			time.Sleep(calibrationChunkSpacing)
 		}
-		frame := upstream.content(i)
 		last = time.Now()
 		if i == 0 {
 			first = last
 		}
 		if errWrite := writeFrame(frame); errWrite != nil {
+			return 0, errWrite
+		}
+	}
+	if tc.batchChunks {
+		if errWrite := write(wsrelay.MessageTypeStreamChunk, map[string]any{"data": batch.String()}); errWrite != nil {
 			return 0, errWrite
 		}
 	}

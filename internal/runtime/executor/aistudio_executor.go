@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -418,11 +419,11 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			return !helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		}
-		processRelayFrames := func(payloads [][]byte) bool {
+		processRelayFrames := func(payloads [][]byte, receivedAt time.Time) bool {
 			for _, payload := range payloads {
 				for _, frame := range splitRelayFrames(payload) {
 					rawPayload := helps.JSONPayload(frame)
-					helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, rawPayload)
+					helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, rawPayload, receivedAt)
 					if replayAccumulator != nil {
 						replayAccumulator.ObserveSSELine(frame)
 					}
@@ -460,8 +461,8 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			return true
 		}
-		finishStream := func() {
-			if !processRelayFrames(relayFrames.Finish()) {
+		finishStream := func(receivedAt time.Time) {
+			if !processRelayFrames(relayFrames.Finish(), receivedAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()
@@ -535,13 +536,13 @@ func (e *AIStudioExecutor) consumeStream(
 				if len(event.Payload) > 0 {
 					reporter.MarkFirstResponseByte()
 					helps.AppendAPIResponseChunk(ctx, e.cfg, event.Payload)
-					if !processRelayFrames(relayFrames.Feed(event.Payload)) {
+					if !processRelayFrames(relayFrames.Feed(event.Payload), event.ReceivedAt) {
 						return false
 					}
 					break
 				}
 			case wsrelay.MessageTypeStreamEnd:
-				finishStream()
+				finishStream(event.ReceivedAt)
 				return false
 			case wsrelay.MessageTypeHTTPResp:
 				if !metadataLogged && event.Status > 0 {
@@ -566,10 +567,10 @@ func (e *AIStudioExecutor) consumeStream(
 					}
 					return false
 				}
-				if !processRelayFrames(relayFrames.Finish()) {
+				if !processRelayFrames(relayFrames.Finish(), event.ReceivedAt) {
 					return false
 				}
-				helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, event.Payload)
+				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, event.Payload, event.ReceivedAt)
 				reporter.ObserveResponseModel(event.Payload)
 				streamUsage.Observe(helps.ParseGeminiUsage(event.Payload), true)
 				shells, action, finishReason := zeroOutputGuard.Observe(event.Payload)
@@ -621,7 +622,7 @@ func (e *AIStudioExecutor) consumeStream(
 				if helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
 					return false
 				}
-				finishStream()
+				finishStream(event.ReceivedAt)
 				return false
 			case wsrelay.MessageTypeError:
 				if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
@@ -640,13 +641,15 @@ func (e *AIStudioExecutor) consumeStream(
 		if !processEvent(first) {
 			return
 		}
+		lastReceivedAt := first.ReceivedAt
 		for event := range wsStream {
+			lastReceivedAt = event.ReceivedAt
 			if !processEvent(event) {
 				return
 			}
 		}
 		if ctx.Err() == nil {
-			if !processRelayFrames(relayFrames.Finish()) {
+			if !processRelayFrames(relayFrames.Finish(), lastReceivedAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()
