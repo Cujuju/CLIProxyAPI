@@ -139,7 +139,13 @@ func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOut
 	event := CodexResponseEventType(payload)
 	switch event {
 	case "response.completed", "response.done", "response.incomplete":
-		frame.terminalError = event == "response.incomplete"
+		// response.done carries the outcome in response.status rather than the event name.
+		switch root.Get("response.status").String() {
+		case "incomplete", "failed", "cancelled":
+			frame.terminalError = true
+		default:
+			frame.terminalError = event == "response.incomplete"
+		}
 		frame.terminal = !frame.terminalError
 		output := root.Get("response.output").Array()
 		frame.outputDone = !hasPriorOutput && hasResponsesTerminalOutput(output)

@@ -35,6 +35,8 @@ type geminiCalibrationCase struct {
 	undelimitedEnd time.Duration
 	// Cancel the caller after its first chunk.
 	cancelAfterFirst bool
+	// End with a relay error message instead of the terminal frame.
+	relayError bool
 }
 
 func TestOutputTimingCalibrationGeminiFamily(t *testing.T) {
@@ -104,6 +106,15 @@ func TestOutputTimingCalibrationGeminiAIStudioHTTPResponse(t *testing.T) {
 	tc := geminiCalibrationCase{chunks: 1, httpResponse: true}
 	record, _ := runAIStudioTimingCalibration(t, geminiTimingUpstream(), tc)
 	requireCalibrationTiming(t, record, usage.OutputTimingSingleChunk, tc.chunks)
+}
+
+// A relay error message after output sets terminal_ms at its receipt.
+func TestOutputTimingCalibrationGeminiAIStudioRelayError(t *testing.T) {
+	tc := geminiCalibrationCase{chunks: 1, relayError: true}
+	record, _ := runAIStudioTimingCalibration(t, geminiTimingUpstream(), tc)
+	if timing := requireCalibrationTiming(t, record, usage.OutputTimingIncomplete, tc.chunks); timing.TerminalMs == nil {
+		t.Errorf("relay error did not set terminal_ms: %s", calibrationTimingSummary(timing))
+	}
 }
 
 // An undelimited final frame flushed at stream_end keeps its chunk's receipt time.
@@ -360,7 +371,7 @@ func runAIStudioTimingCalibration(t *testing.T, upstream calibrationUpstream, tc
 	}
 	if tc.reject {
 		requireGeminiCalibrationRejection(t, errStream)
-	} else if wantFailure := tc.chunks == 0; (errStream != nil) != wantFailure {
+	} else if wantFailure := tc.chunks == 0 || tc.relayError; (errStream != nil) != wantFailure {
 		t.Fatalf("stream error = %v, want failure = %v", errStream, wantFailure)
 	}
 	return capture.await(t), written
@@ -418,6 +429,9 @@ func serveAIStudioTimingPeer(conn *websocket.Conn, upstream calibrationUpstream,
 		}
 	}
 	time.Sleep(tc.tail)
+	if tc.relayError {
+		return last.Sub(first), write(wsrelay.MessageTypeError, map[string]any{"error": "upstream overloaded", "status": http.StatusServiceUnavailable})
+	}
 	for _, frame := range upstream.terminal {
 		if tc.undelimitedEnd > 0 {
 			if errWrite := write(wsrelay.MessageTypeStreamChunk, map[string]any{"data": "data: " + frame}); errWrite != nil {

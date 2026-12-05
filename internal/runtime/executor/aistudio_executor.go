@@ -521,6 +521,10 @@ func (e *AIStudioExecutor) consumeStream(
 		}
 		processEvent := func(event wsrelay.StreamEvent) bool {
 			if event.Err != nil {
+				// Only peer-sent error frames carry a receipt stamp; session loss is not a terminal frame.
+				if event.Type == wsrelay.MessageTypeError && !event.ReceivedAt.IsZero() {
+					reporter.MarkOutputTerminalErrorAt(event.ReceivedAt)
+				}
 				if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
 					return false
 				}

@@ -97,6 +97,10 @@ func classifyGeminiOutputFrame(root ojson.Result) outputFrame {
 	if !candidates.Exists() {
 		candidates = root.Get("response.candidates")
 	}
+	// A blocked prompt ends the stream with no candidates, as geminiPromptBlockErrorMessage reports.
+	if len(candidates.Array()) == 0 && hasOutputText(root, "promptFeedback.blockReason", "response.promptFeedback.blockReason") {
+		frame.terminalError = true
+	}
 	for _, candidate := range candidates.Array() {
 		for _, part := range candidate.Get("content.parts").Array() {
 			text := hasOutputText(part, "text")
