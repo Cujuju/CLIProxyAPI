@@ -227,7 +227,10 @@ The legacy setting name is retained for existing configurations.
   this field does.
   `observed_at`: when this window's reading was taken (RFC 3339 UTC), else `null`.
   Claude and Codex merge response headers with the slower usage lookup, so one
-  credential's windows can carry different times. The credential-level
+  credential's windows can carry different times. Within a response, each
+  window carries the receipt time of the header or Codex stream frame that
+  reported its `used_percent` (or its `status` when it has none); a later frame
+  that omits a window does not advance that window's time. The credential-level
   `observed_at` is the newest snapshot time and can be newer than every
   window's. A spent window that a partial lookup omits keeps its earlier time.
   When a lookup's higher `used_percent` is kept over a newer header for the
