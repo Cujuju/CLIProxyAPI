@@ -1940,7 +1940,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
+		responseHeaders, _, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
