@@ -420,10 +420,15 @@ func (e *AIStudioExecutor) consumeStream(
 			return !helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		}
 		processRelayFrames := func(payloads [][]byte, receivedAt time.Time) bool {
+			// Time every frame read in this batch before a blocking downstream send can cancel delivery.
+			for _, payload := range payloads {
+				for _, frame := range splitRelayFrames(payload) {
+					helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, helps.JSONPayload(frame), receivedAt)
+				}
+			}
 			for _, payload := range payloads {
 				for _, frame := range splitRelayFrames(payload) {
 					rawPayload := helps.JSONPayload(frame)
-					helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, rawPayload, receivedAt)
 					if replayAccumulator != nil {
 						replayAccumulator.ObserveSSELine(frame)
 					}

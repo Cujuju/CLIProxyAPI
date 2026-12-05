@@ -33,6 +33,8 @@ type geminiCalibrationCase struct {
 	httpResponse   bool
 	// Delay before stream_end after an undelimited final frame.
 	undelimitedEnd time.Duration
+	// Cancel the caller after its first chunk.
+	cancelAfterFirst bool
 }
 
 func TestOutputTimingCalibrationGeminiFamily(t *testing.T) {
@@ -113,6 +115,15 @@ func TestOutputTimingCalibrationGeminiAIStudioUndelimitedFinalFrame(t *testing.T
 	if gap := *timing.TerminalMs - *timing.LastOutputMs; gap > calibrationMilliseconds(calibrationTolerance) {
 		t.Errorf("terminal frame stamped at stream_end: %s", calibrationTimingSummary(timing))
 	}
+}
+
+// Frames parsed from one relay read are timed even if the caller cancels mid-delivery.
+func TestOutputTimingCalibrationGeminiAIStudioCancelledBatch(t *testing.T) {
+	upstream := geminiTimingUpstream()
+	upstream.metadata = nil
+	tc := geminiCalibrationCase{chunks: 4, batchChunks: true, cancelAfterFirst: true}
+	record, _ := runAIStudioTimingCalibration(t, upstream, tc)
+	requireCalibrationTiming(t, record, usage.OutputTimingIncomplete, tc.chunks)
 }
 
 func requireGeminiCalibrationSpan(t *testing.T, timing *usage.OutputTiming, written time.Duration, tc geminiCalibrationCase) {
@@ -261,6 +272,10 @@ func runRejectedGeminiTimingCalibration(t *testing.T, upstream calibrationUpstre
 }
 
 func executeGeminiCalibration(ctx context.Context, upstream calibrationUpstream, executor calibrationExecutor, auth *cliproxyauth.Auth) error {
+	return executeGeminiCalibrationWith(ctx, upstream, executor, auth, nil)
+}
+
+func executeGeminiCalibrationWith(ctx context.Context, upstream calibrationUpstream, executor calibrationExecutor, auth *cliproxyauth.Auth, afterChunk func()) error {
 	result, errStream := executor.ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 		Model: upstream.model, Payload: []byte(upstream.payload),
 	}, cliproxyexecutor.Options{SourceFormat: upstream.format, Stream: true})
@@ -272,6 +287,9 @@ func executeGeminiCalibration(ctx context.Context, upstream calibrationUpstream,
 			}
 			time.Sleep(pause)
 			pause = 0
+			if afterChunk != nil {
+				afterChunk()
+			}
 		}
 	}
 	return errStream
@@ -322,7 +340,13 @@ func runAIStudioTimingCalibration(t *testing.T, upstream calibrationUpstream, tc
 		written, errPeer = serveAIStudioTimingPeer(conn, upstream, tc)
 		peerDone <- errPeer
 	}()
-	errStream := executeGeminiCalibration(ctx, upstream, NewAIStudioExecutor(&config.Config{}, "aistudio", relay), auth)
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	var afterChunk func()
+	if tc.cancelAfterFirst {
+		afterChunk = cancelExec
+	}
+	errStream := executeGeminiCalibrationWith(execCtx, upstream, NewAIStudioExecutor(&config.Config{}, "aistudio", relay), auth, afterChunk)
 	select {
 	case errPeer := <-peerDone:
 		if errPeer != nil {
@@ -330,6 +354,9 @@ func runAIStudioTimingCalibration(t *testing.T, upstream calibrationUpstream, tc
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if tc.cancelAfterFirst {
+		return capture.await(t), written
 	}
 	if tc.reject {
 		requireGeminiCalibrationRejection(t, errStream)
