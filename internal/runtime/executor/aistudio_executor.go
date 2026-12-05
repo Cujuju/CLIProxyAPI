@@ -282,6 +282,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			cancelStream()
 		}
 	}()
+	reporter.BeginOutputTiming(helps.OutputProtocolGemini)
 	wsStream, err := e.relay.Stream(streamCtx, authID, wsReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -420,12 +421,14 @@ func (e *AIStudioExecutor) consumeStream(
 		processRelayFrames := func(payloads [][]byte) bool {
 			for _, payload := range payloads {
 				for _, frame := range splitRelayFrames(payload) {
+					rawPayload := helps.JSONPayload(frame)
+					helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, rawPayload)
 					if replayAccumulator != nil {
 						replayAccumulator.ObserveSSELine(frame)
 					}
 					reporter.ObserveResponseModel(frame)
 					streamUsage.ObserveGeminiStream(frame)
-					if len(helps.JSONPayload(frame)) == 0 {
+					if len(rawPayload) == 0 {
 						continue
 					}
 					shells, action, finishReason := zeroOutputGuard.Observe(frame)
@@ -566,6 +569,7 @@ func (e *AIStudioExecutor) consumeStream(
 				if !processRelayFrames(relayFrames.Finish()) {
 					return false
 				}
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, event.Payload)
 				reporter.ObserveResponseModel(event.Payload)
 				streamUsage.Observe(helps.ParseGeminiUsage(event.Payload), true)
 				shells, action, finishReason := zeroOutputGuard.Observe(event.Payload)
