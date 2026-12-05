@@ -395,6 +395,14 @@ microsecond. They measure when the proxy read each frame, including upstream
 buffering and network delay. Hidden reasoning and engine timestamps require
 provider telemetry for direct measurement.
 
+Streaming attempts are measured for Claude Messages, Gemini generateContent
+(Gemini API, Vertex AI, Antigravity, AI Studio), Gemini Interactions (Gemini
+API, Vertex AI, Devin), OpenAI-compatible chat, Codex Responses (HTTP and
+WebSocket), xAI (HTTP and WebSocket), Kimi (chat and Responses), Meta, Copilot
+(chat, Responses and Messages routes), and plugin executors whose native output
+is one of those protocols. WebSocket and relay transports stamp each frame when
+the proxy reads it from the socket. Other attempts report `unsupported`.
+
 | Field | Meaning |
 | --- | --- |
 | `version` | Integer schema version, currently `1`. |
