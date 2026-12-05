@@ -141,7 +141,13 @@ func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOut
 	case "response.completed", "response.done", "response.incomplete":
 		frame.terminalError = event == "response.incomplete"
 		frame.terminal = !frame.terminalError
-		frame.outputDone = !hasPriorOutput && hasResponsesTerminalOutput(root.Get("response.output"))
+		output := root.Get("response.output").Array()
+		frame.outputDone = !hasPriorOutput && hasResponsesTerminalOutput(output)
+		for _, item := range output {
+			if item.Get("type").String() == "reasoning" {
+				classifyResponsesReasoningItem(&frame, item, true)
+			}
+		}
 	case "response.failed", "error":
 		frame.terminalError = true
 	case "response.reasoning_text.delta", "response.reasoning.delta":
@@ -159,18 +165,15 @@ func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOut
 	case "response.output_item.added", "response.output_item.done":
 		item := root.Get("item")
 		itemType := item.Get("type").String()
-		frame.opaqueReasoning = itemType == "reasoning" && hasOutputText(item, "encrypted_content")
-		if event == "response.output_item.added" {
+		itemDone := event == "response.output_item.done"
+		if itemType == "reasoning" {
+			classifyResponsesReasoningItem(&frame, item, itemDone)
+		}
+		if !itemDone {
 			break
 		}
 		switch itemType {
 		case "reasoning":
-			for _, part := range item.Get("summary").Array() {
-				frame.summaryReasoning = frame.summaryReasoning || hasOutputText(part, "text")
-			}
-			for _, part := range item.Get("content").Array() {
-				frame.rawReasoning = frame.rawReasoning || hasOutputText(part, "text")
-			}
 			frame.outputDone = frame.summaryReasoning || frame.rawReasoning
 		case "function_call", "custom_tool_call":
 			frame.outputDone = hasOutputText(item, "name", "arguments", "input")
@@ -188,8 +191,21 @@ func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOut
 	return frame
 }
 
-func hasResponsesTerminalOutput(output ojson.Result) bool {
-	for _, item := range output.Array() {
+func classifyResponsesReasoningItem(frame *outputFrame, item ojson.Result, includeText bool) {
+	frame.opaqueReasoning = frame.opaqueReasoning || hasOutputText(item, "encrypted_content")
+	if !includeText {
+		return
+	}
+	for _, part := range item.Get("summary").Array() {
+		frame.summaryReasoning = frame.summaryReasoning || hasOutputText(part, "text")
+	}
+	for _, part := range item.Get("content").Array() {
+		frame.rawReasoning = frame.rawReasoning || hasOutputText(part, "text")
+	}
+}
+
+func hasResponsesTerminalOutput(output []ojson.Result) bool {
+	for _, item := range output {
 		switch item.Get("type").String() {
 		case "function_call", "custom_tool_call":
 			return true

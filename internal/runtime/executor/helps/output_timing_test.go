@@ -241,6 +241,9 @@ func TestOutputTimingHiddenReasoning(t *testing.T) {
 			`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","encrypted_content":"opaque"}}`,
 			`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"opaque"}}`,
 		}, usage.Detail{}, usage.OutputTimingHiddenReasoningPresent, 0},
+		{"Responses terminal encrypted reasoning", OutputProtocolResponses, []string{
+			`{"type":"response.completed","response":{"output":[{"type":"reasoning","encrypted_content":"x","summary":[]},{"type":"message","content":[{"type":"output_text","text":"answer"}]}],"usage":{"input_tokens":10,"output_tokens":7}}}`,
+		}, timingUsageDetail(t, ParseCodexUsage, `{"response":{"usage":{"input_tokens":10,"output_tokens":7}}}`), usage.OutputTimingHiddenReasoningPresent, 1},
 		{"raw reasoning", OutputProtocolChat, []string{`{"choices":[{"delta":{"reasoning_content":"thought"}}]}`}, usage.Detail{ReasoningTokens: 3, ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningAbsent, 1},
 		{"positive usage without raw reasoning", OutputProtocolResponses, []string{`{"type":"response.reasoning_summary_text.delta","delta":"summary"}`}, usage.Detail{ReasoningTokens: 3, ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningPresent, 1},
 		{"zero reasoning usage", OutputProtocolChat, []string{timingChatText}, usage.Detail{ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningAbsent, 1},
