@@ -18,6 +18,7 @@ const (
 	OutputProtocolChat
 	OutputProtocolGemini
 	OutputProtocolResponses
+	OutputProtocolInteractions
 )
 
 type outputFrame struct {
@@ -107,6 +108,8 @@ func ObserveOutputFrameAt(r *UsageReporter, p OutputProtocol, payload []byte, at
 		}
 	case OutputProtocolResponses:
 		frame, parseUsage = classifyResponsesOutputFrame(root, payload, timing.OutputEvents != 0), ParseCodexUsage
+	case OutputProtocolInteractions:
+		frame, parseUsage = classifyInteractionsOutputFrame(root), ParseInteractionsStreamUsage
 	default:
 		return
 	}
