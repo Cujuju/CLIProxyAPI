@@ -117,8 +117,8 @@ func TestOutputTimingCalibrationInBandErrors(t *testing.T) {
 				t.Fatal("in-band error returned no stream error")
 			}
 			timing := requireCalibrationTiming(t, capture.await(t), usage.OutputTimingNoOutput, 0)
-			if timing.TerminalMs == nil {
-				t.Error("in-band error did not set terminal_ms")
+			if timing.TerminalMs == nil || timing.FirstEventMs == nil {
+				t.Errorf("in-band error frame missing from timing: %s", calibrationTimingSummary(timing))
 			}
 		})
 	}

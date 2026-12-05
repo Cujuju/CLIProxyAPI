@@ -433,6 +433,8 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				}
 				return false
 			}
+			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+			helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, payload)
 			if len(dataLines) > 1 {
 				for _, dataLine := range dataLines {
 					if bytes.Equal(bytes.TrimSpace(dataLine), []byte("[DONE]")) {
@@ -445,8 +447,6 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 					}
 				}
 			}
-			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
-			helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, payload)
 			isDone := bytes.Equal(payload, []byte("[DONE]"))
 			if isDone && openAICompatErrorEvent(eventName) {
 				reporter.MarkOutputTerminalError()
