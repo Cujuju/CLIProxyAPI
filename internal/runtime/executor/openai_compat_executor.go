@@ -473,6 +473,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	// Early role/empty frames are only first-packet fallbacks, not effective tokens.
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolChat)
 	httpResp, err := helps.DoHTTP(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -575,6 +576,8 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			}
 			if !isDone {
 				if streamErr, isError := openAICompatStreamDataError(dataPayload, eventName); isError {
+					helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, dataPayload)
+					reporter.MarkOutputTerminalError()
 					publishStreamError(streamErr, true)
 					return true
 				}
@@ -638,6 +641,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				continue
 			}
 			if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, trimmedLine)
 				publishStreamError(statusErr{code: http.StatusBadGateway, msg: string(trimmedLine)}, true)
 				break
 			}

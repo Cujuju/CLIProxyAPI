@@ -311,6 +311,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolClaude)
 	httpResp, err := doClaudeUpstreamRequest(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -369,6 +370,40 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}()
 		var streamUsage helps.StreamUsageBuffer
 		defer streamUsage.Publish(ctx, reporter)
+		observeOutputFrame := func(payload []byte) {
+			helps.ObserveOutputFrame(reporter, helps.OutputProtocolClaude, payload)
+		}
+		var outputFrame bytes.Buffer
+		observeOutputLine := func(line []byte) {
+			if threadBetas != nil {
+				return
+			}
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				if payload := outputFrame.Bytes(); ojson.ValidBytes(payload) {
+					observeOutputFrame(payload)
+				}
+				outputFrame.Reset()
+				return
+			}
+			data, isData := bytes.CutPrefix(line, []byte("data:"))
+			if !isData {
+				data = helps.JSONPayload(line)
+			}
+			data = bytes.TrimSpace(data)
+			if len(data) == 0 {
+				return
+			}
+			// Observe complete lines before translation and join split SSE data at the event boundary.
+			if outputFrame.Len() == 0 && ojson.ValidBytes(data) {
+				observeOutputFrame(data)
+				return
+			}
+			if outputFrame.Len() > 0 {
+				outputFrame.WriteByte('\n')
+			}
+			outputFrame.Write(data)
+		}
 		emitCancellation := func(cause error) bool {
 			cancelErr := newClaudeOAuthCancellationError(ctx, fp.OAuthCancellation, cause)
 			if cancelErr != nil {
@@ -404,7 +439,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		streamBody := threadBetas.StreamReader(decodedBody, func(messageID string) {
 			commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))
 			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
-		})
+		}, observeOutputFrame)
 		// If the response target is Claude, directly forward complete SSE events without translation.
 		if responseFormat == to {
 			scanner := bufio.NewScanner(streamBody)
@@ -430,6 +465,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 			for scanner.Scan() {
 				line := scanner.Bytes()
+				observeOutputLine(line)
 				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 				reporter.ObserveResponseModel(line)
 				streamUsage.ObserveClaudeStream(line)
@@ -452,6 +488,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 					}
 				}
 			}
+			observeOutputLine(nil)
 			if !flushEvent() {
 				emitCancellation(ctx.Err())
 				return
@@ -496,6 +533,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		upstreamCompleted := false
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			observeOutputLine(line)
 			eventBuf.Write(line)
 			eventBuf.WriteByte('\n')
 			if len(bytes.TrimSpace(line)) == 0 {
@@ -534,6 +572,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
 				case <-ctx.Done():
+					observeOutputLine(nil)
 					if eventBuf.Len() > 0 {
 						observeClaudeSSEEvent(eventBuf.Bytes(), &upstreamMessageID, &upstreamCompleted, &upstreamStreamErr)
 						streamUsage.ObserveClaudeSSEEvent(eventBuf.Bytes())
@@ -552,6 +591,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				break
 			}
 		}
+		observeOutputLine(nil)
 		if eventBuf.Len() > 0 {
 			observeClaudeSSEEvent(eventBuf.Bytes(), &upstreamMessageID, &upstreamCompleted, &upstreamStreamErr)
 			streamUsage.ObserveClaudeSSEEvent(eventBuf.Bytes())

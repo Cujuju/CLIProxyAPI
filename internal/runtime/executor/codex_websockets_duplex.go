@@ -838,6 +838,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						continue
 					}
 					abandoned := helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+					abandoned.BeginOutputTiming(helps.OutputProtocolResponses)
 					abandoned.ObserveUpstreamTransport("websocket")
 					abandoned.SetTranslatedReasoningEffort(prepared.clientBody, prepared.to.String())
 					abandoned.PublishFailure(logging.WithFreshResponseHeadersHolder(followupCtx), terminalError)
@@ -858,6 +859,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		var outputFallback [][]byte
 		// A business rejection followed by EOF with nothing outstanding stays terminal.
 		terminalBusinessRejection := false
+		reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 		for {
 			frame, errRead := readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
 			kind, payload := frame.msgType, frame.payload
@@ -1023,6 +1025,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if !wasFirstResponse {
 					responseCtx = logging.WithFreshResponseHeadersHolder(followupCtx)
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+					reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 					reporter.ObserveUpstreamTransport("websocket")
 					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 					reporter.StartResponseTTFT()
@@ -1035,6 +1038,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			// Steering acknowledgements, pending notifications and failures are opaque:
 			// preserve their IDs, input, sequence numbers and event types byte-for-byte.
 			if strings.HasPrefix(eventType, "response.steer.") {
+				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
 				id := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.id").String())
 				parent := strings.Clone(ojson.GetBytesNoCopy(payload, "steer.previous_response_id").String())
 				metadataMu.Lock()
@@ -1108,6 +1112,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					delete(attemptedCreates, eventPrepared)
 					eventCtx = logging.WithFreshResponseHeadersHolder(followupCtx)
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+					eventReporter.BeginOutputTiming(helps.OutputProtocolResponses)
 					eventReporter.ObserveUpstreamTransport("websocket")
 					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
 					terminalDeliveryPending = true
@@ -1121,7 +1126,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				eventReporter.SetUpstreamID(failedID)
 				if credentialFailure != nil {
 					if !ambiguous {
-						observeCodexTokenEvent(eventReporter, payload)
+						helps.ObserveOutputFrameAt(eventReporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
+						helps.ObserveResponsesTTFT(eventReporter, payload)
 						logging.MergeResponseHeaders(eventCtx, frameHeaders)
 						eventReporter.PublishFailure(eventCtx, credentialFailure)
 					}
@@ -1143,7 +1149,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return
 				}
 			}
-			observeCodexTokenEvent(eventReporter, payload)
+			helps.ObserveOutputFrameAt(eventReporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
+			helps.ObserveResponsesTTFT(eventReporter, payload)
 			logging.MergeResponseHeaders(eventCtx, frameHeaders)
 			restoreMultiAgent := !eventPrepared.multiAgentV2Conflict && (eventPrepared.optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgent)

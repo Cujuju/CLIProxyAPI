@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -113,18 +114,99 @@ func IsResponsesTokenEvent(payload []byte) bool {
 	}
 }
 
-// ObserveResponsesTokenEvent inspects a Responses API frame payload and records TTFT if the frame
-// represents the first meaningful token event. It records the first packet arrival time as a fallback
-// and exits immediately with zero allocations once effective token TTFT is set.
+// ObserveResponsesTokenEvent tracks the frame for enabled output timing and records TTFT.
 func ObserveResponsesTokenEvent(reporter *UsageReporter, payload []byte) {
-	if reporter != nil && len(payload) > 0 {
-		reporter.ObserveResponseModel(payload)
+	if reporter != nil && reporter.outputTimingBegun() {
+		ObserveOutputFrame(reporter, OutputProtocolResponses, payload)
 	}
+	ObserveResponsesTTFT(reporter, payload)
+}
+
+// ObserveResponsesTTFT records the response model and observes the event for TTFT.
+func ObserveResponsesTTFT(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
+	reporter.ObserveResponseModel(payload)
 	if reporter.IsTTFTSet() {
 		return
 	}
 	reporter.ObserveTokenEvent(IsResponsesTokenEvent(payload))
+}
+
+func classifyResponsesOutputFrame(root ojson.Result, payload []byte, hasPriorOutput bool) outputFrame {
+	frame := outputFrame{usage: root.Get("response.usage").IsObject()}
+	event := CodexResponseEventType(payload)
+	switch event {
+	case "response.completed", "response.done", "response.incomplete":
+		frame.terminalError = event == "response.incomplete"
+		frame.terminal = !frame.terminalError
+		frame.outputDone = !hasPriorOutput && hasResponsesTerminalOutput(root.Get("response.output"))
+	case "response.failed", "error":
+		frame.terminalError = true
+	case "response.reasoning_text.delta", "response.reasoning.delta":
+		frame.rawReasoning = hasOutputText(root, "delta")
+		frame.output = frame.rawReasoning
+	case "response.reasoning_summary_text.delta":
+		frame.summaryReasoning = hasOutputText(root, "delta")
+		frame.output = frame.summaryReasoning
+	case "response.reasoning_text.done":
+		frame.rawReasoning = hasOutputText(root, "text")
+		frame.outputDone = frame.rawReasoning
+	case "response.reasoning_summary_text.done", "response.reasoning_summary_part.done":
+		frame.summaryReasoning = hasOutputText(root, "text", "part.text")
+		frame.outputDone = frame.summaryReasoning
+	case "response.output_item.added", "response.output_item.done":
+		item := root.Get("item")
+		itemType := item.Get("type").String()
+		frame.opaqueReasoning = itemType == "reasoning" && hasOutputText(item, "encrypted_content")
+		if event == "response.output_item.added" {
+			break
+		}
+		switch itemType {
+		case "reasoning":
+			for _, part := range item.Get("summary").Array() {
+				frame.summaryReasoning = frame.summaryReasoning || hasOutputText(part, "text")
+			}
+			for _, part := range item.Get("content").Array() {
+				frame.rawReasoning = frame.rawReasoning || hasOutputText(part, "text")
+			}
+			frame.outputDone = frame.summaryReasoning || frame.rawReasoning
+		case "function_call", "custom_tool_call":
+			frame.outputDone = hasOutputText(item, "name", "arguments", "input")
+		default:
+			frame.outputDone = IsResponsesTokenEvent(payload)
+		}
+	default:
+		isOutput := IsResponsesTokenEvent(payload)
+		if strings.HasSuffix(event, ".done") {
+			frame.outputDone = isOutput
+		} else {
+			frame.output = isOutput
+		}
+	}
+	return frame
+}
+
+func hasResponsesTerminalOutput(output ojson.Result) bool {
+	for _, item := range output.Array() {
+		switch item.Get("type").String() {
+		case "function_call", "custom_tool_call":
+			return true
+		case "message":
+			for _, part := range item.Get("content").Array() {
+				switch part.Get("type").String() {
+				case "output_text":
+					if hasOutputText(part, "text") {
+						return true
+					}
+				case "refusal":
+					if hasOutputText(part, "refusal") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
