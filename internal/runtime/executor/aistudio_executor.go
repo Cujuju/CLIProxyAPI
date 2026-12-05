@@ -461,8 +461,10 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			return true
 		}
-		finishStream := func(receivedAt time.Time) {
-			if !processRelayFrames(relayFrames.Finish(), receivedAt) {
+		// Frames flushed at stream end were completed by the last chunk that fed the buffer.
+		var lastChunkAt time.Time
+		finishStream := func() {
+			if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()
@@ -536,13 +538,14 @@ func (e *AIStudioExecutor) consumeStream(
 				if len(event.Payload) > 0 {
 					reporter.MarkFirstResponseByte()
 					helps.AppendAPIResponseChunk(ctx, e.cfg, event.Payload)
+					lastChunkAt = event.ReceivedAt
 					if !processRelayFrames(relayFrames.Feed(event.Payload), event.ReceivedAt) {
 						return false
 					}
 					break
 				}
 			case wsrelay.MessageTypeStreamEnd:
-				finishStream(event.ReceivedAt)
+				finishStream()
 				return false
 			case wsrelay.MessageTypeHTTPResp:
 				if !metadataLogged && event.Status > 0 {
@@ -567,7 +570,7 @@ func (e *AIStudioExecutor) consumeStream(
 					}
 					return false
 				}
-				if !processRelayFrames(relayFrames.Finish(), event.ReceivedAt) {
+				if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 					return false
 				}
 				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, event.Payload, event.ReceivedAt)
@@ -622,7 +625,7 @@ func (e *AIStudioExecutor) consumeStream(
 				if helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
 					return false
 				}
-				finishStream(event.ReceivedAt)
+				finishStream()
 				return false
 			case wsrelay.MessageTypeError:
 				if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
@@ -641,15 +644,13 @@ func (e *AIStudioExecutor) consumeStream(
 		if !processEvent(first) {
 			return
 		}
-		lastReceivedAt := first.ReceivedAt
 		for event := range wsStream {
-			lastReceivedAt = event.ReceivedAt
 			if !processEvent(event) {
 				return
 			}
 		}
 		if ctx.Err() == nil {
-			if !processRelayFrames(relayFrames.Finish(), lastReceivedAt) {
+			if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()

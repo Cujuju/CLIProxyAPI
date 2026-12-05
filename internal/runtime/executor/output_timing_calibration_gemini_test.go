@@ -31,6 +31,8 @@ type geminiCalibrationCase struct {
 	reject         bool
 	batchChunks    bool
 	httpResponse   bool
+	// Delay before stream_end after an undelimited final frame.
+	undelimitedEnd time.Duration
 }
 
 func TestOutputTimingCalibrationGeminiFamily(t *testing.T) {
@@ -100,6 +102,17 @@ func TestOutputTimingCalibrationGeminiAIStudioHTTPResponse(t *testing.T) {
 	tc := geminiCalibrationCase{chunks: 1, httpResponse: true}
 	record, _ := runAIStudioTimingCalibration(t, geminiTimingUpstream(), tc)
 	requireCalibrationTiming(t, record, usage.OutputTimingSingleChunk, tc.chunks)
+}
+
+// An undelimited final frame flushed at stream_end keeps its chunk's receipt time.
+func TestOutputTimingCalibrationGeminiAIStudioUndelimitedFinalFrame(t *testing.T) {
+	tc := geminiCalibrationCase{chunks: calibrationChunkCount, undelimitedEnd: calibrationDelay}
+	record, written := runAIStudioTimingCalibration(t, geminiTimingUpstream(), tc)
+	timing := requireCalibrationTiming(t, record, usage.OutputTimingMeasured, tc.chunks)
+	requireGeminiCalibrationSpan(t, timing, written, tc)
+	if gap := *timing.TerminalMs - *timing.LastOutputMs; gap > calibrationMilliseconds(calibrationTolerance) {
+		t.Errorf("terminal frame stamped at stream_end: %s", calibrationTimingSummary(timing))
+	}
 }
 
 func requireGeminiCalibrationSpan(t *testing.T, timing *usage.OutputTiming, written time.Duration, tc geminiCalibrationCase) {
@@ -379,9 +392,16 @@ func serveAIStudioTimingPeer(conn *websocket.Conn, upstream calibrationUpstream,
 	}
 	time.Sleep(tc.tail)
 	for _, frame := range upstream.terminal {
+		if tc.undelimitedEnd > 0 {
+			if errWrite := write(wsrelay.MessageTypeStreamChunk, map[string]any{"data": "data: " + frame}); errWrite != nil {
+				return 0, errWrite
+			}
+			continue
+		}
 		if errWrite := writeFrame(frame); errWrite != nil {
 			return 0, errWrite
 		}
 	}
+	time.Sleep(tc.undelimitedEnd)
 	return last.Sub(first), write(wsrelay.MessageTypeStreamEnd, nil)
 }
