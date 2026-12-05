@@ -183,6 +183,7 @@ func (e *XAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth
 						streamUsage.ObserveResponsesStream(eventData)
 					}
 					if errTerminal, okFail := xaiTerminalFailureErr(pendingEventName, eventData); okFail {
+						reporter.MarkOutputTerminalError()
 						helps.RecordAPIResponseError(ctx, e.cfg, errTerminal)
 						if !streamUsage.PublishFailure(ctx, reporter, errTerminal) {
 							reporter.PublishFailure(ctx, errTerminal)

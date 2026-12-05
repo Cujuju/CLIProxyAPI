@@ -426,6 +426,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			frameData = nil
 			if len(dataLines) == 0 {
 				if openAICompatErrorEvent(eventName) {
+					reporter.MarkOutputTerminalError()
 					failStream(statusErr{code: http.StatusBadGateway, msg: "upstream error event ended without data"}, false)
 					streamFailed = true
 					return true
@@ -445,12 +446,14 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, payload)
 			isDone := bytes.Equal(payload, []byte("[DONE]"))
 			if isDone && openAICompatErrorEvent(eventName) {
+				reporter.MarkOutputTerminalError()
 				failStream(statusErr{code: http.StatusBadGateway, msg: "upstream error event ended before [DONE]"}, false)
 				streamFailed = true
 				return true
 			}
 			if !isDone {
 				if streamErr, isErr := openAICompatStreamDataError(payload, eventName); isErr {
+					reporter.MarkOutputTerminalError()
 					failStream(streamErr, true)
 					streamFailed = true
 					return true
@@ -461,6 +464,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 					if !containsPayload {
 						msg = "upstream error event ended without data"
 					}
+					reporter.MarkOutputTerminalError()
 					failStream(statusErr{code: http.StatusBadGateway, msg: msg}, containsPayload)
 					streamFailed = true
 					return true
@@ -521,17 +525,18 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				continue
 			}
 			if bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) {
+				streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent)
+				if !isErr {
+					if !openAICompatErrorEvent(upstreamEvent) {
+						continue
+					}
+					streamErr = statusErr{code: http.StatusBadGateway, msg: string(trimmed)}
+				}
 				helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, trimmed)
-				if streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent); isErr {
-					failStream(streamErr, true)
-					streamFailed = true
-					break scanLoop
-				}
-				if openAICompatErrorEvent(upstreamEvent) {
-					failStream(statusErr{code: http.StatusBadGateway, msg: string(trimmed)}, true)
-					streamFailed = true
-					break scanLoop
-				}
+				reporter.MarkOutputTerminalError()
+				failStream(streamErr, true)
+				streamFailed = true
+				break scanLoop
 			}
 		}
 		errScan := scanner.Err()

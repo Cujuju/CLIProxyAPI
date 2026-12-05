@@ -89,6 +89,55 @@ func TestOutputTimingCalibrationOpenAIStreams(t *testing.T) {
 	}
 }
 
+func TestOutputTimingCalibrationXAIHTTPErrorEvent(t *testing.T) {
+	upstream := openAIResponsesTimingUpstream("grok-4.6", false, func(cfg *config.Config) calibrationExecutor { return NewXAIExecutor(cfg) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if _, errWrite := io.WriteString(w, "event: error\ndata: upstream overloaded\n\n"); errWrite != nil {
+			t.Errorf("SSE upstream: %v", errWrite)
+		}
+	}))
+	t.Cleanup(server.Close)
+	ctx, capture := captureGeminiCalibration(t)
+	ctx, auth := upstream.authFor(t, ctx, server.URL)
+	if errStream := executeGeminiCalibration(ctx, upstream, upstream.newExecutor(&config.Config{}), auth); errStream == nil {
+		t.Fatal("xAI error event returned no stream error")
+	}
+	timing := requireCalibrationTiming(t, capture.await(t), usage.OutputTimingNoOutput, 0)
+	if timing.TerminalMs == nil {
+		t.Error("xAI plain-text error event did not set terminal_ms")
+	}
+}
+
+func TestOutputTimingCalibrationKimiChatIgnoresBareDelta(t *testing.T) {
+	const kimiModel = "kimi-k2.6"
+	upstream := chatTimingUpstream()
+	upstream.payload = strings.ReplaceAll(upstream.payload, upstream.model, kimiModel)
+	upstream.model = kimiModel
+	upstream.newExecutor = func(cfg *config.Config) calibrationExecutor { return NewKimiExecutor(cfg) }
+	delta := upstream.content(1)
+	upstream.content = func(int) string {
+		return delta + "\n\n" + delta
+	}
+	record, _ := upstream.run(t, 1, 0, 0, false)
+	requireCalibrationTiming(t, record, usage.OutputTimingSingleChunk, 1)
+}
+
+func TestOutputTimingCalibrationXAINativeReasoning(t *testing.T) {
+	upstream := openAIResponsesTimingUpstream("grok-4.6", false, func(cfg *config.Config) calibrationExecutor { return NewXAIExecutor(cfg) })
+	upstream.content = func(int) string {
+		return `{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"thinking"}`
+	}
+	record, _ := upstream.run(t, 1, 0, 0, false)
+	timing := requireCalibrationTiming(t, record, usage.OutputTimingSingleChunk, 1)
+	if !record.Detail.ReasoningTokensReported || record.Detail.ReasoningTokens <= 0 {
+		t.Fatal("xAI fixture did not report positive reasoning tokens")
+	}
+	if timing.HiddenReasoning != usage.OutputTimingHiddenReasoningAbsent {
+		t.Errorf("xAI native reasoning hidden_reasoning = %q, want absent", timing.HiddenReasoning)
+	}
+}
+
 func openAIResponsesTimingUpstream(model string, ws bool, newExecutor func(*config.Config) calibrationExecutor) calibrationUpstream {
 	upstream := codexTimingUpstream(ws)
 	upstream.newExecutor = newExecutor
