@@ -612,7 +612,6 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	var accumulatedThinking strings.Builder
 	var accumulatedContent strings.Builder
 	var finalUsage *helps.DevinUsage
-	var usageReceivedAt time.Time
 	var accumulatedSignature []byte
 	var signatureType string
 
@@ -657,6 +656,19 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 	}()
 	var frameReceivedAt time.Time
+	observedOutputFrames := make(map[time.Time]struct{})
+	observeInteractionsEvent := func(event []byte, receivedAt time.Time, output bool) {
+		if receivedAt.IsZero() {
+			return
+		}
+		if output {
+			if _, observed := observedOutputFrames[receivedAt]; observed {
+				return
+			}
+			observedOutputFrames[receivedAt] = struct{}{}
+		}
+		helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, event, receivedAt)
+	}
 	var emitInteractionsEventAt func(rawJSON []byte, receivedAt time.Time) bool
 	emitInteractionsEventAt = func(rawJSON []byte, receivedAt time.Time) bool {
 		if translationFailed {
@@ -698,9 +710,8 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			helps.AppendAPIResponseChunk(ctx, e.cfg, []byte("=== INTERMEDIATE INTERACTIONS STREAM ===\n"))
 		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, append(append([]byte{}, trimmed...), '\n'))
-		if !receivedAt.IsZero() {
-			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, trimmed, receivedAt)
-		}
+		isOutput := eventType == "step.delta" && ojson.GetBytesNoCopy(trimmed, "delta.type").String() != "thought_signature"
+		observeInteractionsEvent(trimmed, receivedAt, isOutput)
 
 		if responseFormat == sdktranslator.FormatInteractions {
 			frame := []byte(fmt.Sprintf("data: %s\n\n", string(trimmed)))
@@ -836,7 +847,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		if toolCallCount > 0 {
 			// Record text in receipt order even when delivery waits for tools to finish.
 			if reporter != nil {
-				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, contentDelta(stepIndex, chunk), receivedAt)
+				observeInteractionsEvent(contentDelta(stepIndex, chunk), receivedAt, true)
 			}
 			postToolBufferedContent = append(postToolBufferedContent, chunk)
 			return true
@@ -1158,10 +1169,9 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			lastStopReason = frameRes.StopReason
 		}
 
+		hasFrameUsage := false
 		if frameRes.Usage != nil {
-			if devinTotalInputTokens(frameRes.Usage) != 0 || frameRes.Usage.CompletionTokens != 0 {
-				usageReceivedAt = frameReceivedAt
-			}
+			hasFrameUsage = devinTotalInputTokens(frameRes.Usage) != 0 || frameRes.Usage.CompletionTokens != 0
 			if reporter != nil {
 				reporter.SetUpstreamID(frameRes.Usage.RequestID)
 			}
@@ -1209,17 +1219,23 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				}
 				if finalUsage.PromptTokens == 0 && inTok != 0 {
 					finalUsage.PromptTokens = inTok
-					usageReceivedAt = frameReceivedAt
+					hasFrameUsage = true
 				}
 				if finalUsage.CompletionTokens == 0 && outTok != 0 {
 					finalUsage.CompletionTokens = outTok
-					usageReceivedAt = frameReceivedAt
+					hasFrameUsage = true
 				}
 				if finalUsage.CachedTokens == 0 && cachedTok != 0 {
 					finalUsage.CachedTokens = cachedTok
-					usageReceivedAt = frameReceivedAt
+					hasFrameUsage = true
 				}
 			}
+		}
+		if hasFrameUsage {
+			usageDoc := ojson.NewDocString(`{}`)
+			_ = usageDoc.Set("usage.total_input_tokens", devinTotalInputTokens(finalUsage))
+			_ = usageDoc.Set("usage.total_output_tokens", finalUsage.CompletionTokens)
+			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, usageDoc.Bytes(), frameReceivedAt)
 		}
 		if len(frameRes.DeltaSignature) > 0 {
 			accumulatedSignature = append(accumulatedSignature, frameRes.DeltaSignature...)
@@ -1480,18 +1496,10 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 	}
 	completedEvent := completedDoc.Bytes()
-	completedReceivedAt := frameReceivedAt
-	if !usageReceivedAt.IsZero() {
-		// The completion combines usage and EOS from separate Connect frames.
-		usageDoc := ojson.NewDoc([]byte(`{}`))
-		_ = usageDoc.SetRaw("usage", ojson.GetBytesNoCopy(completedEvent, "interaction.usage").Raw)
-		helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, usageDoc.Bytes(), usageReceivedAt)
-		terminalDoc := ojson.NewDoc(completedEvent)
-		_ = terminalDoc.Delete("interaction.usage")
-		helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, terminalDoc.Bytes(), frameReceivedAt)
-		completedReceivedAt = time.Time{}
-	}
-	if !emitInteractionsEventAt(completedEvent, completedReceivedAt) {
+	terminalDoc := ojson.NewDoc(completedEvent)
+	_ = terminalDoc.Delete("interaction.usage")
+	observeInteractionsEvent(terminalDoc.Bytes(), frameReceivedAt, false)
+	if !emitInteractionsEventAt(completedEvent, time.Time{}) {
 		return
 	}
 	completedPublished = true

@@ -15,14 +15,18 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestOutputTimingCalibrationDevin(t *testing.T) {
 	const (
 		model                 = "swe-2"
 		connectContentField   = 3
+		connectThinkingField  = 9
 		connectSignatureField = 10
 		connectMessageIDField = 1
+		patchInputTokens      = 55
+		patchOutputTokens     = 9
 	)
 	for _, tc := range []struct {
 		name                         string
@@ -32,6 +36,8 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 		rejected                     bool
 		trailerError                 bool
 		barePatch                    bool
+		thinkingAndText              bool
+		truncatedPatch               bool
 		status                       string
 	}{
 		{name: "short", outputs: calibrationChunkCount, status: usage.OutputTimingMeasured},
@@ -44,6 +50,8 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 		{name: "delayed_eos_after_usage", outputs: 1, trailerDelay: calibrationDelay, status: usage.OutputTimingSingleChunk},
 		{name: "terminal_error_before_created", trailerError: true, status: usage.OutputTimingNoOutput},
 		{name: "delayed_eos_after_bare_patch", outputs: 1, barePatch: true, trailerDelay: calibrationDelay, status: usage.OutputTimingSingleChunk},
+		{name: "thinking_and_text_in_one_frame", outputs: 1, thinkingAndText: true, status: usage.OutputTimingSingleChunk},
+		{name: "usage_before_truncated_patch", outputs: 1, incomplete: true, truncatedPatch: true, status: usage.OutputTimingIncomplete},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			written := make(chan time.Duration, 1)
@@ -78,10 +86,20 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 					if i == 0 {
 						first = last
 					}
-					if tc.barePatch {
+					switch {
+					case tc.barePatch:
 						const patch = "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch"
 						write(devinPatchFramesWithParseError(patch, "invalid character '*' looking for beginning of value", ""))
-					} else {
+					case tc.thinkingAndText:
+						payload := protowire.AppendTag(nil, connectThinkingField, protowire.BytesType)
+						payload = protowire.AppendString(payload, "thinking")
+						payload = protowire.AppendTag(payload, connectContentField, protowire.BytesType)
+						payload = protowire.AppendString(payload, "text")
+						write(helps.WrapConnectEnvelope(payload))
+					case tc.truncatedPatch:
+						write(buildIssue7442DevinUsageFrame(patchInputTokens, patchOutputTokens, 0, 0))
+						write(task6DevinFrames(`{"input":"*** Begin Patch\n*** Add File: a.txt\n+ok\n*** End Patch"}`, false, ""))
+					default:
 						write(devinContentTestFrame(connectContentField, "text"))
 					}
 				}
@@ -109,7 +127,7 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 			}
 			req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":[{"role":"user","content":"hello"}]}`)}
 			opts := cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatInteractions}
-			if tc.barePatch {
+			if tc.barePatch || tc.truncatedPatch {
 				req.Payload = []byte(task6PatchRequest)
 				opts.SourceFormat = sdktranslator.FormatOpenAIResponse
 				opts.OriginalRequest = req.Payload
@@ -133,7 +151,16 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 					t.Fatalf("stream error = %v, want error = %v", errStream, wantError)
 				}
 			}
-			timing := requireCalibrationTiming(t, capture.await(t), tc.status, tc.outputs)
+			record := capture.await(t)
+			timing := requireCalibrationTiming(t, record, tc.status, tc.outputs)
+			if tc.truncatedPatch {
+				if !record.Failed || record.Detail.InputTokens != patchInputTokens || record.Detail.OutputTokens != patchOutputTokens {
+					t.Fatalf("patch usage = %d input / %d output (failed=%v), want %d / %d (failed=true)", record.Detail.InputTokens, record.Detail.OutputTokens, record.Failed, patchInputTokens, patchOutputTokens)
+				}
+				if timing.UsageMs == nil {
+					t.Errorf("missing usage timing for truncated patch: %s", calibrationTimingSummary(timing))
+				}
+			}
 			if tc.incomplete && timing.TerminalMs != nil {
 				t.Errorf("terminal timing without Connect EOS: %s", calibrationTimingSummary(timing))
 			}
