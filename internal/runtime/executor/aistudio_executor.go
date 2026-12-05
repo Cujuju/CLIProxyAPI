@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -282,6 +283,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			cancelStream()
 		}
 	}()
+	reporter.BeginOutputTiming(helps.OutputProtocolGemini)
 	wsStream, err := e.relay.Stream(streamCtx, authID, wsReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -417,15 +419,22 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			return !helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		}
-		processRelayFrames := func(payloads [][]byte) bool {
+		processRelayFrames := func(payloads [][]byte, receivedAt time.Time) bool {
+			// Time every frame read in this batch before a blocking downstream send can cancel delivery.
 			for _, payload := range payloads {
 				for _, frame := range splitRelayFrames(payload) {
+					helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, helps.JSONPayload(frame), receivedAt)
+				}
+			}
+			for _, payload := range payloads {
+				for _, frame := range splitRelayFrames(payload) {
+					rawPayload := helps.JSONPayload(frame)
 					if replayAccumulator != nil {
 						replayAccumulator.ObserveSSELine(frame)
 					}
 					reporter.ObserveResponseModel(frame)
 					streamUsage.ObserveGeminiStream(frame)
-					if len(helps.JSONPayload(frame)) == 0 {
+					if len(rawPayload) == 0 {
 						continue
 					}
 					shells, action, finishReason := zeroOutputGuard.Observe(frame)
@@ -457,8 +466,10 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			return true
 		}
+		// Frames flushed at stream end were completed by the last chunk that fed the buffer.
+		var lastChunkAt time.Time
 		finishStream := func() {
-			if !processRelayFrames(relayFrames.Finish()) {
+			if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()
@@ -510,6 +521,10 @@ func (e *AIStudioExecutor) consumeStream(
 		}
 		processEvent := func(event wsrelay.StreamEvent) bool {
 			if event.Err != nil {
+				// Only peer-sent error frames carry a receipt stamp; session loss is not a terminal frame.
+				if event.Type == wsrelay.MessageTypeError && !event.ReceivedAt.IsZero() {
+					reporter.MarkOutputTerminalErrorAt(event.ReceivedAt)
+				}
 				if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
 					return false
 				}
@@ -532,7 +547,8 @@ func (e *AIStudioExecutor) consumeStream(
 				if len(event.Payload) > 0 {
 					reporter.MarkFirstResponseByte()
 					helps.AppendAPIResponseChunk(ctx, e.cfg, event.Payload)
-					if !processRelayFrames(relayFrames.Feed(event.Payload)) {
+					lastChunkAt = event.ReceivedAt
+					if !processRelayFrames(relayFrames.Feed(event.Payload), event.ReceivedAt) {
 						return false
 					}
 					break
@@ -563,9 +579,10 @@ func (e *AIStudioExecutor) consumeStream(
 					}
 					return false
 				}
-				if !processRelayFrames(relayFrames.Finish()) {
+				if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 					return false
 				}
+				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, event.Payload, event.ReceivedAt)
 				reporter.ObserveResponseModel(event.Payload)
 				streamUsage.Observe(helps.ParseGeminiUsage(event.Payload), true)
 				shells, action, finishReason := zeroOutputGuard.Observe(event.Payload)
@@ -642,7 +659,7 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 		}
 		if ctx.Err() == nil {
-			if !processRelayFrames(relayFrames.Finish()) {
+			if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()

@@ -123,6 +123,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	translated = requestPayload
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+	reporter.BeginOutputTiming(helps.OutputProtocolGemini)
 	httpResp, errDo := helps.DoHTTP(helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream"), httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -254,6 +255,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			if payload == nil {
 				continue
 			}
+			helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, payload)
 			sawUpstreamJSON = true
 
 			// Capture accounting before the client-facing filter renames usage.

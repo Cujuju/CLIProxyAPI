@@ -33,6 +33,7 @@ type calibrationExecutor interface {
 
 type calibrationUpstream struct {
 	newExecutor func(*config.Config) calibrationExecutor
+	prepareAuth func(*testing.T, context.Context, string) (context.Context, *cliproxyauth.Auth)
 	model       string
 	format      sdktranslator.Format
 	payload     string
@@ -42,6 +43,14 @@ type calibrationUpstream struct {
 	terminal    []string
 	websocket   bool
 	drainPause  time.Duration
+}
+
+func (upstream calibrationUpstream) authFor(t *testing.T, ctx context.Context, baseURL string) (context.Context, *cliproxyauth.Auth) {
+	t.Helper()
+	if upstream.prepareAuth != nil {
+		return upstream.prepareAuth(t, ctx, baseURL)
+	}
+	return ctx, &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"base_url": baseURL}}
 }
 
 func TestOutputTimingCalibration(t *testing.T) {
@@ -237,7 +246,7 @@ func (upstream calibrationUpstream) run(t *testing.T, chunks int, preamble, tail
 	cfg := &config.Config{}
 	// Exercise Codex bootstrap buffering in the preamble case.
 	cfg.Codex.StreamBootstrapBuffering = preamble > 0
-	auth := &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"base_url": server.URL}}
+	ctx, auth := upstream.authFor(t, ctx, server.URL)
 	result, streamErr := upstream.newExecutor(cfg).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 		Model: upstream.model, Payload: []byte(upstream.payload),
 	}, cliproxyexecutor.Options{SourceFormat: upstream.format, Headers: upstream.headers, Stream: true})

@@ -18,6 +18,7 @@ const (
 	OutputProtocolChat
 	OutputProtocolGemini
 	OutputProtocolResponses
+	OutputProtocolInteractions
 )
 
 type outputFrame struct {
@@ -107,6 +108,8 @@ func ObserveOutputFrameAt(r *UsageReporter, p OutputProtocol, payload []byte, at
 		}
 	case OutputProtocolResponses:
 		frame, parseUsage = classifyResponsesOutputFrame(root, payload, timing.OutputEvents != 0), ParseCodexUsage
+	case OutputProtocolInteractions:
+		frame, parseUsage = classifyInteractionsOutputFrame(root), ParseInteractionsStreamUsage
 	default:
 		return
 	}
@@ -164,10 +167,15 @@ func ObserveOutputFrameAt(r *UsageReporter, p OutputProtocol, payload []byte, at
 // MarkOutputTerminalError records a terminal error the executor detected outside the
 // frame payload, such as an SSE `event: error` name. No-op unless timing has begun.
 func (r *UsageReporter) MarkOutputTerminalError() {
+	r.MarkOutputTerminalErrorAt(time.Now())
+}
+
+// MarkOutputTerminalErrorAt is MarkOutputTerminalError using the error frame's receipt time.
+func (r *UsageReporter) MarkOutputTerminalErrorAt(at time.Time) {
 	if r == nil {
 		return
 	}
-	elapsed := time.Since(r.requestedAt).Round(time.Microsecond)
+	elapsed := at.Sub(r.requestedAt).Round(time.Microsecond)
 	offset := float64(elapsed) / float64(time.Millisecond)
 	tracker := &r.outputTiming
 	tracker.mu.Lock()

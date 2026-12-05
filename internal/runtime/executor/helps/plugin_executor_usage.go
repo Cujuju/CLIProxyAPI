@@ -2,12 +2,29 @@ package helps
 
 import (
 	"bytes"
+	"context"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+type pluginExecutorOutputTimingReporterKey struct{}
+
+// WithPluginExecutorOutputTimingReporter shares a routed stream's reporter with the native adapter.
+func WithPluginExecutorOutputTimingReporter(ctx context.Context, reporter *UsageReporter) context.Context {
+	return context.WithValue(ctx, pluginExecutorOutputTimingReporterKey{}, reporter)
+}
+
+// PluginExecutorOutputTimingReporter retrieves the routed reporter for output timing only.
+func PluginExecutorOutputTimingReporter(ctx context.Context) *UsageReporter {
+	if ctx == nil {
+		return nil
+	}
+	reporter, _ := ctx.Value(pluginExecutorOutputTimingReporterKey{}).(*UsageReporter)
+	return reporter
+}
 
 // ParsePluginExecutorResponseUsage extracts token usage from a non-streaming plugin executor response.
 func ParsePluginExecutorResponseUsage(protocol string, payload []byte) usage.Detail {
@@ -103,16 +120,22 @@ func ObservePluginExecutorStreamTTFT(protocol string, reporter *UsageReporter, p
 		return
 	}
 	reporter.RecordFirstPacket()
+	reporter.ObserveResponseModel(payload)
+	if reporter.IsTTFTSet() {
+		return
+	}
+	var isTokenEvent func([]byte) bool
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "claude":
-		ObserveClaudeTokenEvent(reporter, payload)
+		isTokenEvent = IsClaudeTokenEvent
 	case "gemini", "antigravity", "interactions", "interactions-response":
-		ObserveGeminiTokenEvent(reporter, payload)
+		isTokenEvent = IsGeminiTokenEvent
 	case "codex", "openai-response":
-		ObserveResponsesTokenEvent(reporter, payload)
+		isTokenEvent = IsResponsesTokenEvent
 	default:
-		ObserveChatTokenEvent(reporter, payload)
+		isTokenEvent = IsChatTokenEvent
 	}
+	reporter.ObserveTokenEvent(isTokenEvent(payload))
 }
 
 func parseClaudePayloadUsage(payload []byte) usage.Detail {

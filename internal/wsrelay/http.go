@@ -28,11 +28,12 @@ type HTTPResponse struct {
 
 // StreamEvent represents a streaming response event from clients.
 type StreamEvent struct {
-	Type    string
-	Payload []byte
-	Status  int
-	Headers http.Header
-	Err     error
+	Type       string
+	Payload    []byte
+	Status     int
+	Headers    http.Header
+	Err        error
+	ReceivedAt time.Time
 }
 
 // NonStream executes a non-streaming HTTP request using the websocket provider.
@@ -145,26 +146,30 @@ func (m *Manager) Stream(ctx context.Context, provider string, req *HTTPRequest)
 					_ = send(StreamEvent{Err: errors.New("wsrelay: stream closed")})
 					return
 				}
+				event := StreamEvent{Type: msg.Type, ReceivedAt: msg.receivedAt}
 				switch msg.Type {
 				case MessageTypeStreamStart:
 					resp := decodeResponse(msg.Payload)
-					if okSend := send(StreamEvent{Type: MessageTypeStreamStart, Status: resp.Status, Headers: resp.Headers}); !okSend {
+					event.Status, event.Headers = resp.Status, resp.Headers
+					if !send(event) {
 						return
 					}
 				case MessageTypeStreamChunk:
-					chunk := decodeChunk(msg.Payload)
-					if okSend := send(StreamEvent{Type: MessageTypeStreamChunk, Payload: chunk}); !okSend {
+					event.Payload = decodeChunk(msg.Payload)
+					if !send(event) {
 						return
 					}
 				case MessageTypeStreamEnd:
-					_ = send(StreamEvent{Type: MessageTypeStreamEnd})
+					_ = send(event)
 					return
 				case MessageTypeError:
-					_ = send(StreamEvent{Type: MessageTypeError, Err: decodeError(msg.Payload)})
+					event.Err = decodeError(msg.Payload)
+					_ = send(event)
 					return
 				case MessageTypeHTTPResp:
 					resp := decodeResponse(msg.Payload)
-					_ = send(StreamEvent{Type: MessageTypeHTTPResp, Status: resp.Status, Headers: resp.Headers, Payload: resp.Body})
+					event.Status, event.Headers, event.Payload = resp.Status, resp.Headers, resp.Body
+					_ = send(event)
 					return
 				default:
 				}

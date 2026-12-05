@@ -971,6 +971,9 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	if !isImagenModel(baseModel) {
+		reporter.BeginOutputTiming(helps.OutputProtocolGemini)
+	}
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -1115,14 +1118,15 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 				}
 				line = scanner.Bytes()
 			}
+			rawPayload := helps.JSONPayload(line)
 			if !isImagenModel(baseModel) {
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, rawPayload)
 				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			}
 			if replayAccumulator != nil {
 				replayAccumulator.ObserveSSELine(line)
 			}
 			reporter.ObserveResponseModel(line)
-			rawPayload := helps.JSONPayload(line)
 			if len(rawPayload) > 0 && len(pendingFilterLine) > 0 && !ojson.ValidBytes(rawPayload) {
 				continue
 			}
@@ -1395,6 +1399,9 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	if !isImagenModel(baseModel) {
+		reporter.BeginOutputTiming(helps.OutputProtocolGemini)
+	}
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -1539,14 +1546,15 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 				}
 				line = scanner.Bytes()
 			}
+			rawPayload := helps.JSONPayload(line)
 			if !isImagenModel(baseModel) {
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolGemini, rawPayload)
 				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			}
 			if replayAccumulator != nil {
 				replayAccumulator.ObserveSSELine(line)
 			}
 			reporter.ObserveResponseModel(line)
-			rawPayload := helps.JSONPayload(line)
 			if len(rawPayload) > 0 && len(pendingFilterLine) > 0 && !ojson.ValidBytes(rawPayload) {
 				continue
 			}
@@ -2318,6 +2326,7 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	reporter.BeginOutputTiming(helps.OutputProtocolInteractions)
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -2373,6 +2382,7 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 				payload = []byte("[DONE]")
 			}
 			if len(payload) > 0 {
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolInteractions, payload)
 				reporter.ObserveResponseModel(payload)
 				if detail, ok := helps.ParseInteractionsStreamUsage(payload); ok {
 					streamUsage.Observe(detail, true)

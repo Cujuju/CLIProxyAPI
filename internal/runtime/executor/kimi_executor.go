@@ -349,6 +349,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolChat)
 	httpResp, err := helps.DoHTTP(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -425,30 +426,37 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			frameData = nil
 			if len(dataLines) == 0 {
 				if openAICompatErrorEvent(eventName) {
+					reporter.MarkOutputTerminalError()
 					failStream(statusErr{code: http.StatusBadGateway, msg: "upstream error event ended without data"}, false)
 					streamFailed = true
 					return true
 				}
 				return false
 			}
+			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+			helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, payload)
 			if len(dataLines) > 1 {
 				for _, dataLine := range dataLines {
 					if bytes.Equal(bytes.TrimSpace(dataLine), []byte("[DONE]")) {
+						if openAICompatErrorEvent(eventName) {
+							reporter.MarkOutputTerminalError()
+						}
 						failStream(statusErr{code: http.StatusBadGateway, msg: "upstream stream ended with incomplete data before [DONE]"}, false)
 						streamFailed = true
 						return true
 					}
 				}
 			}
-			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
 			isDone := bytes.Equal(payload, []byte("[DONE]"))
 			if isDone && openAICompatErrorEvent(eventName) {
+				reporter.MarkOutputTerminalError()
 				failStream(statusErr{code: http.StatusBadGateway, msg: "upstream error event ended before [DONE]"}, false)
 				streamFailed = true
 				return true
 			}
 			if !isDone {
 				if streamErr, isErr := openAICompatStreamDataError(payload, eventName); isErr {
+					reporter.MarkOutputTerminalError()
 					failStream(streamErr, true)
 					streamFailed = true
 					return true
@@ -459,6 +467,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 					if !containsPayload {
 						msg = "upstream error event ended without data"
 					}
+					reporter.MarkOutputTerminalError()
 					failStream(statusErr{code: http.StatusBadGateway, msg: msg}, containsPayload)
 					streamFailed = true
 					return true
@@ -519,16 +528,18 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				continue
 			}
 			if bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) {
-				if streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent); isErr {
-					failStream(streamErr, true)
-					streamFailed = true
-					break scanLoop
+				streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent)
+				if !isErr {
+					if !openAICompatErrorEvent(upstreamEvent) {
+						continue
+					}
+					streamErr = statusErr{code: http.StatusBadGateway, msg: string(trimmed)}
 				}
-				if openAICompatErrorEvent(upstreamEvent) {
-					failStream(statusErr{code: http.StatusBadGateway, msg: string(trimmed)}, true)
-					streamFailed = true
-					break scanLoop
-				}
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, trimmed)
+				reporter.MarkOutputTerminalError()
+				failStream(streamErr, true)
+				streamFailed = true
+				break scanLoop
 			}
 		}
 		errScan := scanner.Err()
@@ -794,6 +805,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -908,6 +920,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 			if bytes.HasPrefix(line, dataTag) {
 				dataBytes := bytes.TrimSpace(line[len(dataTag):])
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolResponses, dataBytes)
 				eventType := ojson.GetBytesNoCopy(dataBytes, "type").String()
 				if eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.done" {
 					if usage, ok := helps.ParseCodexUsage(dataBytes); ok && (usage.TotalTokens > 0 || usage.InputTokens > 0) {

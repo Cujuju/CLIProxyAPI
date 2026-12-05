@@ -480,6 +480,7 @@ func TestKimiExecutorExecuteStream_InBandSSEErrorFailsWithoutSynthesizingDone(t 
 			ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			apiCapture := logging.NewDeferredAPICapture()
 			reqCtx := logging.WithDeferredAPICapture(context.WithValue(context.Background(), "gin", ginCtx), apiCapture)
+			reqCtx = usage.WithStream(reqCtx, true)
 			result, errExecute := exec.ExecuteStream(reqCtx, auth, cliproxyexecutor.Request{
 				Model:   "kimi-k2.5",
 				Payload: []byte(`{"model":"kimi-k2.5","messages":[{"role":"user","content":"hi"}],"stream":true}`),
@@ -513,6 +514,9 @@ func TestKimiExecutorExecuteStream_InBandSSEErrorFailsWithoutSynthesizingDone(t 
 			record := waitKimiUsageRecord(t, capture)
 			if !record.Failed {
 				t.Fatalf("expected in-band SSE error to publish failure, got Failed=false")
+			}
+			if tc.name == "event_error_plain_text_data" && (record.OutputTiming == nil || record.OutputTiming.TerminalMs == nil) {
+				t.Error("Kimi plain-text error event did not set terminal_ms")
 			}
 			if record.Fail.Body != "upstream stream returned an error payload" {
 				t.Fatalf("expected sanitized usage failure body, got %q", record.Fail.Body)

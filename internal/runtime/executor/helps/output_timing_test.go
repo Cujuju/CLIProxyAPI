@@ -20,6 +20,7 @@ const (
 )
 
 func TestOutputTimingProtocols(t *testing.T) {
+	const interactionsCompleted = `{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":10,"total_output_tokens":7}}}`
 	tests := []struct {
 		name                 string
 		protocol             OutputProtocol
@@ -81,6 +82,17 @@ func TestOutputTimingProtocols(t *testing.T) {
 				`{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":7}}}`,
 			},
 			detail: timingUsageDetail(t, ParseCodexUsage, `{"response":{"usage":{"input_tokens":10,"output_tokens":7}}}`),
+			total:  7, reason: usage.OutputTimingReasonFirstOutputUsageUnreported,
+		},
+		{
+			name: "Interactions", protocol: OutputProtocolInteractions,
+			frames: []string{
+				`{"event_type":"interaction.created","interaction":{"id":"interaction_1"}}`,
+				"event: step.delta\n" + `data: {"event_type":"step.delta","delta":{"type":"text","text":"first"}}`,
+				`data: {"event_type":"step.delta","delta":{"type":"text","content":{"type":"text","text":" second"}}}`,
+				"event: interaction.completed\n" + "data: " + interactionsCompleted,
+			},
+			detail: timingUsageDetail(t, ParseInteractionsStreamUsage, interactionsCompleted),
 			total:  7, reason: usage.OutputTimingReasonFirstOutputUsageUnreported,
 		},
 	}
@@ -151,10 +163,34 @@ func TestOutputTimingStatus(t *testing.T) {
 		{"terminal-only incomplete output", OutputProtocolResponses, []string{
 			`{"type":"response.incomplete","response":{"id":"r_buf","status":"incomplete","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}}`,
 		}, false, usage.OutputTimingIncomplete, 1, true},
+		{"response.done with incomplete status", OutputProtocolResponses, []string{
+			`{"type":"response.output_text.delta","delta":"partial"}`, `{"type":"response.done","response":{"status":"incomplete"}}`,
+		}, false, usage.OutputTimingIncomplete, 1, true},
+		{"Gemini prompt block", OutputProtocolGemini, []string{
+			`{"promptFeedback":{"blockReason":"SAFETY"}}`,
+		}, true, usage.OutputTimingNoOutput, 0, true},
+		{"Antigravity prompt block", OutputProtocolGemini, []string{
+			`{"response":{"promptFeedback":{"blockReason":"OTHER"}}}`,
+		}, true, usage.OutputTimingNoOutput, 0, true},
 		{"typeless Codex error", OutputProtocolResponses, []string{
 			`{"error":{"type":"rate_limit_error","message":"Too many requests"},"headers":{"retry-after":"11","x-request-id":"req-inferred-type"}}`,
 		}, true, usage.OutputTimingNoOutput, 0, true},
 		{"failed record", OutputProtocolChat, []string{timingChatText, timingChatDone}, true, usage.OutputTimingIncomplete, 1, true},
+		{"Interactions metadata only", OutputProtocolInteractions, []string{
+			`{"event_type":"interaction.created","interaction":{"id":"interaction_1"}}`,
+			`{"event_type":"interaction.status_update","interaction":{"status":"in_progress"}}`,
+			`{"event_type":"step.start","step":{"type":"model_output"}}`,
+			`{"event_type":"step.stop"}`,
+			"data: [DONE]",
+		}, false, usage.OutputTimingNoOutput, 0, false},
+		{"Interactions terminal error", OutputProtocolInteractions, []string{
+			`{"event_type":"step.delta","delta":{"type":"text","text":"partial"}}`,
+			`{"event_type":"interaction.failed"}`,
+		}, false, usage.OutputTimingIncomplete, 1, true},
+		{"Interactions incomplete finish", OutputProtocolInteractions, []string{
+			`{"event_type":"step.delta","delta":{"type":"text","text":"partial"}}`,
+			`{"event_type":"finish","status":"incomplete"}`,
+		}, false, usage.OutputTimingIncomplete, 1, true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -248,6 +284,9 @@ func TestOutputTimingHiddenReasoning(t *testing.T) {
 		{"positive usage without raw reasoning", OutputProtocolResponses, []string{`{"type":"response.reasoning_summary_text.delta","delta":"summary"}`}, usage.Detail{ReasoningTokens: 3, ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningPresent, 1},
 		{"zero reasoning usage", OutputProtocolChat, []string{timingChatText}, usage.Detail{ReasoningTokensReported: true}, usage.OutputTimingHiddenReasoningAbsent, 1},
 		{"unreported reasoning usage", OutputProtocolChat, []string{timingChatText}, usage.Detail{}, usage.OutputTimingHiddenReasoningUnknown, 1},
+		{"Interactions thought signature", OutputProtocolInteractions, []string{
+			`{"event_type":"step.delta","delta":{"type":"thought_signature","signature":"opaque"}}`,
+		}, usage.Detail{}, usage.OutputTimingHiddenReasoningPresent, 0},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
