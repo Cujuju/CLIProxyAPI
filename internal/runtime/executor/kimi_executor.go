@@ -349,6 +349,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolChat)
 	httpResp, err := helps.DoHTTP(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -441,6 +442,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				}
 			}
 			payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+			helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, payload)
 			isDone := bytes.Equal(payload, []byte("[DONE]"))
 			if isDone && openAICompatErrorEvent(eventName) {
 				failStream(statusErr{code: http.StatusBadGateway, msg: "upstream error event ended before [DONE]"}, false)
@@ -519,6 +521,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				continue
 			}
 			if bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) {
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolChat, trimmed)
 				if streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent); isErr {
 					failStream(streamErr, true)
 					streamFailed = true
@@ -794,6 +797,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -908,6 +912,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 			if bytes.HasPrefix(line, dataTag) {
 				dataBytes := bytes.TrimSpace(line[len(dataTag):])
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolResponses, dataBytes)
 				eventType := ojson.GetBytesNoCopy(dataBytes, "type").String()
 				if eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.done" {
 					if usage, ok := helps.ParseCodexUsage(dataBytes); ok && (usage.TotalTokens > 0 || usage.InputTokens > 0) {

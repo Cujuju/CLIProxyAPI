@@ -60,6 +60,7 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, enriched, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)

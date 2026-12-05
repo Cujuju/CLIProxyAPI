@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -773,6 +774,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
 	logXAIWebsocketRequest(executionSessionID, authID, wsURL, wsReqBody)
 
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	var conn *websocket.Conn
 	var closer *websocketConnectionCloser
 	var respHS *http.Response
@@ -965,7 +967,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				_ = send(cliproxyexecutor.StreamChunk{Err: ctx.Err()})
 				return
 			}
-			msgType, payload, errRead := readXAIWebsocketMessage(ctx, sess, conn, readCh)
+			frame, errRead := readXAIWebsocketMessage(ctx, sess, conn, readCh)
 			if errRead != nil {
 				if sess != nil && ctx != nil && ctx.Err() != nil {
 					terminateReason = "context_done"
@@ -997,8 +999,8 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				_ = send(cliproxyexecutor.StreamChunk{Err: mappedErr})
 				return
 			}
-			if msgType != websocket.TextMessage {
-				if msgType == websocket.BinaryMessage {
+			if frame.msgType != websocket.TextMessage {
+				if frame.msgType == websocket.BinaryMessage {
 					errBinary := fmt.Errorf("xai websockets executor: unexpected binary message")
 					terminateReason = "unexpected_binary"
 					terminateErr = errBinary
@@ -1013,10 +1015,11 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				continue
 			}
 
-			payload = bytes.TrimSpace(payload)
+			payload := bytes.TrimSpace(frame.payload)
 			if len(payload) == 0 {
 				continue
 			}
+			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolResponses, payload, frame.stamp.At)
 			reporter.MarkFirstResponseByte()
 			helps.AppendAPIWebsocketResponse(ctx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
@@ -1591,38 +1594,35 @@ func shouldRetryXAIWebsocketSend(err error) bool {
 	return shouldRetryCodexWebsocketSend(err)
 }
 
-func readXAIWebsocketMessage(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead) (int, []byte, error) {
+func readXAIWebsocketMessage(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead) (codexWebsocketRead, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if sess == nil {
 		if conn == nil {
-			return 0, nil, fmt.Errorf("xai websockets executor: websocket conn is nil")
+			return codexWebsocketRead{}, fmt.Errorf("xai websockets executor: websocket conn is nil")
 		}
 		msgType, payload, errRead := conn.ReadMessage()
-		return msgType, payload, errRead
+		return codexWebsocketRead{conn: conn, msgType: msgType, payload: payload, stamp: logging.StampResponseHeaders()}, errRead
 	}
 	if conn == nil {
-		return 0, nil, fmt.Errorf("xai websockets executor: websocket conn is nil")
+		return codexWebsocketRead{}, fmt.Errorf("xai websockets executor: websocket conn is nil")
 	}
 	if readCh == nil {
-		return 0, nil, fmt.Errorf("xai websockets executor: session read channel is nil")
+		return codexWebsocketRead{}, fmt.Errorf("xai websockets executor: session read channel is nil")
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			return 0, nil, ctx.Err()
+			return codexWebsocketRead{}, ctx.Err()
 		case ev, ok := <-readCh:
 			if !ok {
-				return 0, nil, fmt.Errorf("xai websockets executor: session read channel closed")
+				return codexWebsocketRead{}, fmt.Errorf("xai websockets executor: session read channel closed")
 			}
 			if ev.conn != conn {
 				continue
 			}
-			if ev.err != nil {
-				return 0, nil, ev.err
-			}
-			return ev.msgType, ev.payload, nil
+			return ev, ev.err
 		}
 	}
 }
@@ -1633,6 +1633,7 @@ func (e *XAIWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, co
 	}
 	for {
 		msgType, payload, errRead := conn.ReadMessage()
+		stamp := logging.StampResponseHeaders()
 		if errRead != nil {
 			sess.markTerminalError(conn, errRead)
 			invalidate := func() {
@@ -1688,7 +1689,7 @@ func (e *XAIWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, co
 			continue
 		}
 		select {
-		case ch <- codexWebsocketRead{conn: conn, msgType: msgType, payload: payload}:
+		case ch <- codexWebsocketRead{conn: conn, msgType: msgType, payload: payload, stamp: stamp}:
 		case <-done:
 		}
 	}

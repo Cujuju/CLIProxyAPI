@@ -58,6 +58,7 @@ func (e *XAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	reporter.BeginOutputTiming(helps.OutputProtocolResponses)
 	httpResp, err := helps.DoHTTP(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -169,7 +170,9 @@ func (e *XAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth
 			}
 
 			if bytes.HasPrefix(line, xaiDataTag) {
-				eventDataList := xaiNormalizeReasoningSummaryDataEvents(bytes.TrimSpace(line[len(xaiDataTag):]))
+				rawEventData := bytes.TrimSpace(line[len(xaiDataTag):])
+				helps.ObserveOutputFrame(reporter, helps.OutputProtocolResponses, rawEventData)
+				eventDataList := xaiNormalizeReasoningSummaryDataEvents(rawEventData)
 				hasPendingEventLine := pendingEventLine != nil
 				var pendingEventName string
 				if hasPendingEventLine && bytes.HasPrefix(pendingEventLine, xaiEventTag) {

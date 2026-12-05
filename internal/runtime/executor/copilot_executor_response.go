@@ -90,17 +90,27 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 	}
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
+	var protocol helps.OutputProtocol
+	switch prepared.route.Format {
+	case sdktranslator.FormatOpenAI:
+		protocol = helps.OutputProtocolChat
+	case sdktranslator.FormatOpenAIResponse:
+		protocol = helps.OutputProtocolResponses
+	case sdktranslator.FormatClaude:
+		protocol = helps.OutputProtocolClaude
+	}
+	reporter.BeginOutputTiming(protocol)
 	resp, err := e.send(ctx, auth, opts, &prepared, reporter)
 	if err != nil {
 		return nil, err
 	}
 	streamLogger := helps.BindAPIResponseStreamLogger(ctx, e.cfg)
 	out := make(chan cliproxyexecutor.StreamChunk)
-	go e.copilotStream(ctx, req, opts, prepared, resp.Body, reporter, streamLogger, out)
+	go e.copilotStream(ctx, req, opts, prepared, resp.Body, reporter, protocol, streamLogger, out)
 	return &cliproxyexecutor.StreamResult{Headers: resp.Header.Clone(), Chunks: out}, nil
 }
 
-func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, prepared copilotPreparedRequest, body io.ReadCloser, reporter *helps.UsageReporter, streamLogger *helps.APIResponseStreamLogger, out chan<- cliproxyexecutor.StreamChunk) {
+func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, prepared copilotPreparedRequest, body io.ReadCloser, reporter *helps.UsageReporter, protocol helps.OutputProtocol, streamLogger *helps.APIResponseStreamLogger, out chan<- cliproxyexecutor.StreamChunk) {
 	defer close(out)
 	defer closeCopilotResponse(body)
 	scanner := helps.NewCodexSSEScanner(ctx, body, 16<<20)
@@ -162,6 +172,7 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		if len(data) == 0 {
 			continue
 		}
+		helps.ObserveOutputFrame(reporter, protocol, data)
 		done := bytes.Equal(data, []byte("[DONE]"))
 		if !done && !ojson.ValidBytes(data) {
 			fail(statusErr{code: http.StatusBadGateway, msg: "copilot: invalid SSE data"})
