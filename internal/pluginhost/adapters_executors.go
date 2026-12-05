@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -1237,6 +1238,23 @@ func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth
 	return result, err
 }
 
+func pluginExecutorOutputProtocol(format sdktranslator.Format) helps.OutputProtocol {
+	switch format {
+	case sdktranslator.FormatClaude:
+		return helps.OutputProtocolClaude
+	case sdktranslator.FormatGemini, sdktranslator.FormatAntigravity:
+		return helps.OutputProtocolGemini
+	case sdktranslator.FormatInteractions, "interactions-response":
+		return helps.OutputProtocolInteractions
+	case sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse:
+		return helps.OutputProtocolResponses
+	case sdktranslator.FormatOpenAI:
+		return helps.OutputProtocolChat
+	default:
+		return 0
+	}
+}
+
 func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (result *coreexecutor.StreamResult, attribution *pluginapi.UsageAttribution, err error) {
 	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
 		if _, local := homeplugins.ExecutorGrant(ctx); local {
@@ -1292,6 +1310,16 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			return nil, nil, errAvailable
 		}
 	}
+	timingReporter := reporter
+	if timingReporter == nil {
+		timingReporter = helps.PluginExecutorOutputTimingReporter(ctx)
+	}
+	timingProtocol := pluginExecutorOutputProtocol(prepared.outputFormat)
+	if timingProtocol != 0 {
+		timingReporter.BeginOutputTiming(timingProtocol)
+	} else {
+		timingReporter = nil
+	}
 	pluginResp, errExecuteStream := a.executor.ExecuteStream(ctx, pluginReq)
 	if errExecuteStream != nil {
 		return nil, nil, a.homeLocalExecutorError(ctx, errExecuteStream)
@@ -1300,14 +1328,14 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 	}
-	chunks := a.observeAndTranslateExecutorStream(ctx, prepared, pluginResp.Chunks, reporter)
+	chunks := a.observeAndTranslateExecutorStream(ctx, prepared, pluginResp.Chunks, reporter, timingReporter, timingProtocol)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		Chunks:  chunks,
 	}, pluginResp.Attribution, nil
 }
 
-func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter) <-chan coreexecutor.StreamChunk {
+func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter, timingReporter *helps.UsageReporter, timingProtocol helps.OutputProtocol) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1319,7 +1347,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 		}
 		return out
 	}
-	if reporter == nil {
+	if reporter == nil && timingReporter == nil {
 		return a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, in))
 	}
 
@@ -1328,12 +1356,38 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 	var streamErr error
 	var publishOnce sync.Once
 	var lineBuffer []byte
+	var receivedAt time.Time
+	var eventData *helps.SSEJSONAssembler
+	if timingReporter != nil {
+		eventData = helps.NewSSEJSONAssembler(0)
+	}
+	observeLine := func(line []byte) {
+		if reporter != nil {
+			helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), line, &streamUsage)
+		}
+		if eventData == nil {
+			return
+		}
+		data := bytes.TrimSpace(line)
+		if sseData, ok := bytes.CutPrefix(data, []byte("data:")); ok {
+			data = bytes.TrimSpace(sseData)
+		}
+		if bytes.Equal(data, []byte("[DONE]")) {
+			eventData.Reset()
+		} else {
+			data = eventData.Push(bytes.TrimSuffix(line, []byte("\n")))
+		}
+		helps.ObserveOutputFrameAt(timingReporter, timingProtocol, data, receivedAt)
+	}
 
 	publishResult := func() {
 		publishOnce.Do(func() {
 			if len(lineBuffer) > 0 {
-				helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
+				observeLine(lineBuffer)
 				lineBuffer = nil
+			}
+			if reporter == nil {
+				return
 			}
 			if streamErr != nil {
 				if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
@@ -1381,6 +1435,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				}
 
 				if len(chunk.Payload) > 0 {
+					receivedAt = time.Now()
 					helps.ObservePluginExecutorStreamTTFT(prepared.outputFormat.String(), reporter, chunk.Payload)
 
 					lineBuffer = append(lineBuffer, chunk.Payload...)
@@ -1391,11 +1446,11 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 						}
 						line := lineBuffer[:idx+1]
 						lineBuffer = lineBuffer[idx+1:]
-						helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), line, &streamUsage)
+						observeLine(line)
 					}
 					if len(lineBuffer) > 0 {
 						if jsonBytes := helps.ExtractStreamJSONPayload(lineBuffer); len(jsonBytes) > 0 && json.Valid(jsonBytes) {
-							helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
+							observeLine(lineBuffer)
 							lineBuffer = nil
 						}
 					}

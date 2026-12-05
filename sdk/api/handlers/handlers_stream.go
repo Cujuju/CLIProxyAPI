@@ -126,6 +126,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		reporter.SetTranslatedReasoningEffort(req.Payload, entryProtocol)
 		reporter.StartResponseTTFT()
 	}
+	execCtx = helps.WithPluginExecutorOutputTimingReporter(execCtx, reporter)
 	var (
 		streamResult *coreexecutor.StreamResult
 		attribution  *pluginapi.UsageAttribution
