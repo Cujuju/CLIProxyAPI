@@ -180,6 +180,7 @@ func (e *CopilotExecutor) copilotStream(ctx context.Context, req cliproxyexecuto
 		}
 		if !done {
 			if errEvent := copilotResponseError(data); errEvent != nil {
+				reporter.MarkOutputTerminalError()
 				fail(errEvent)
 				return
 			}

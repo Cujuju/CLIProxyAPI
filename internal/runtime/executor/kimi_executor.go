@@ -436,6 +436,9 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			if len(dataLines) > 1 {
 				for _, dataLine := range dataLines {
 					if bytes.Equal(bytes.TrimSpace(dataLine), []byte("[DONE]")) {
+						if openAICompatErrorEvent(eventName) {
+							reporter.MarkOutputTerminalError()
+						}
 						failStream(statusErr{code: http.StatusBadGateway, msg: "upstream stream ended with incomplete data before [DONE]"}, false)
 						streamFailed = true
 						return true

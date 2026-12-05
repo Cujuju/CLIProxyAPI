@@ -89,24 +89,47 @@ func TestOutputTimingCalibrationOpenAIStreams(t *testing.T) {
 	}
 }
 
-func TestOutputTimingCalibrationXAIHTTPErrorEvent(t *testing.T) {
-	upstream := openAIResponsesTimingUpstream("grok-4.6", false, func(cfg *config.Config) calibrationExecutor { return NewXAIExecutor(cfg) })
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		if _, errWrite := io.WriteString(w, "event: error\ndata: upstream overloaded\n\n"); errWrite != nil {
-			t.Errorf("SSE upstream: %v", errWrite)
+// Errors recognized from in-band frames set terminal_ms before the failure is published.
+func TestOutputTimingCalibrationInBandErrors(t *testing.T) {
+	kimiChat := chatTimingUpstream()
+	kimiChat.payload = strings.ReplaceAll(kimiChat.payload, kimiChat.model, "kimi-k2.6")
+	kimiChat.model = "kimi-k2.6"
+	kimiChat.newExecutor = func(cfg *config.Config) calibrationExecutor { return NewKimiExecutor(cfg) }
+	for name, tc := range map[string]struct {
+		upstream calibrationUpstream
+		body     string
+	}{
+		"xai_http":             {openAIResponsesTimingUpstream("grok-4.6", false, func(cfg *config.Config) calibrationExecutor { return NewXAIExecutor(cfg) }), "event: error\ndata: upstream overloaded\n\n"},
+		"kimi_chat_multi_data": {kimiChat, "event: error\ndata: upstream overloaded\ndata: [DONE]\n\n"},
+		"copilot_messages":     {copilotTimingUpstream(claudeTimingUpstream(), "claude-opus-5", copilot.Messages), `data: {"error":{"type":"rate_limit_error","message":"slow down"}}` + "\n\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if _, errWrite := io.WriteString(w, tc.body); errWrite != nil {
+					t.Errorf("SSE upstream: %v", errWrite)
+				}
+			}))
+			t.Cleanup(server.Close)
+			ctx, capture := captureGeminiCalibration(t)
+			ctx, auth := tc.upstream.authFor(t, ctx, server.URL)
+			if errStream := executeGeminiCalibration(ctx, tc.upstream, tc.upstream.newExecutor(&config.Config{}), auth); errStream == nil {
+				t.Fatal("in-band error returned no stream error")
+			}
+			timing := requireCalibrationTiming(t, capture.await(t), usage.OutputTimingNoOutput, 0)
+			if timing.TerminalMs == nil {
+				t.Error("in-band error did not set terminal_ms")
+			}
+		})
+	}
+	t.Run("xai_websocket", func(t *testing.T) {
+		upstream := openAIResponsesTimingUpstream("grok-4.6", true, func(cfg *config.Config) calibrationExecutor { return NewXAIWebsocketsExecutor(cfg) })
+		upstream.terminal = []string{`{"type":"response.error","status":429,"error":{"message":"slow down"}}`}
+		record, _ := upstream.run(t, 1, 0, 0, true)
+		if timing := requireCalibrationTiming(t, record, usage.OutputTimingIncomplete, 1); timing.TerminalMs == nil {
+			t.Error("in-band error did not set terminal_ms")
 		}
-	}))
-	t.Cleanup(server.Close)
-	ctx, capture := captureGeminiCalibration(t)
-	ctx, auth := upstream.authFor(t, ctx, server.URL)
-	if errStream := executeGeminiCalibration(ctx, upstream, upstream.newExecutor(&config.Config{}), auth); errStream == nil {
-		t.Fatal("xAI error event returned no stream error")
-	}
-	timing := requireCalibrationTiming(t, capture.await(t), usage.OutputTimingNoOutput, 0)
-	if timing.TerminalMs == nil {
-		t.Error("xAI plain-text error event did not set terminal_ms")
-	}
+	})
 }
 
 func TestOutputTimingCalibrationKimiChatIgnoresBareDelta(t *testing.T) {
