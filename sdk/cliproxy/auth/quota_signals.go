@@ -60,13 +60,26 @@ func ProviderSupportsQuotaObservation(provider string) bool {
 //
 // Providers without quota headers discard stale header signals.
 func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers http.Header, observedAt time.Time) bool {
+	return q.observeResponseHeaderTimesForProvider(provider, headers, nil, observedAt, true)
+}
+
+// ObserveResponseHeaderTimesForProvider replaces the snapshot using each header's receipt time.
+func (q *QuotaState) ObserveResponseHeaderTimesForProvider(provider string, headers http.Header, headerTimes map[string]time.Time, observedAt time.Time) bool {
+	return q.observeResponseHeaderTimesForProvider(provider, headers, headerTimes, observedAt, false)
+}
+
+func (q *QuotaState) observeResponseHeaderTimesForProvider(provider string, headers http.Header, headerTimes map[string]time.Time, observedAt time.Time, singleBatch bool) bool {
 	if q == nil {
 		return false
 	}
 	if !ProviderSupportsQuotaObservation(provider) {
 		return q.ClearObservationSignals()
 	}
-	next := collectQuotaSignals(provider, headers)
+	var sourceKeys map[string]string
+	if len(headerTimes) > 0 {
+		sourceKeys = make(map[string]string, len(headers))
+	}
+	next := collectQuotaSignalsWithSourceKeys(provider, headers, sourceKeys)
 	if len(next) == 0 {
 		return false
 	}
@@ -76,7 +89,16 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	if observedAt.Before(q.ObservedAt) {
 		return false
 	}
+	signalTimes := make(map[string]time.Time, len(next))
+	for name := range next {
+		if singleBatch {
+			signalTimes[name] = observedAt
+		} else {
+			signalTimes[name] = headerTimes[sourceKeys[name]]
+		}
+	}
 	q.Signals = next
+	q.SignalObservedAt = signalTimes
 	q.ObservedAt = observedAt
 	return true
 }
@@ -106,10 +128,11 @@ func (q *QuotaState) ClearObservationSignals() bool {
 		return false
 	}
 	clearLookupTime := len(q.LookupWindows) == 0 && !q.LookedUpAt.IsZero()
-	if len(q.Signals) == 0 && q.ObservedAt.IsZero() && len(q.LookupSignals) == 0 && !clearLookupTime {
+	if len(q.Signals) == 0 && len(q.SignalObservedAt) == 0 && q.ObservedAt.IsZero() && len(q.LookupSignals) == 0 && !clearLookupTime {
 		return false
 	}
 	q.Signals = nil
+	q.SignalObservedAt = nil
 	q.ObservedAt = time.Time{}
 	q.LookupSignals = nil
 	if clearLookupTime {
@@ -125,6 +148,7 @@ func applyObservationFields(dst *QuotaState, observation QuotaState) {
 	}
 	dst.ObservedAt = observation.ObservedAt
 	dst.Signals = observation.Signals
+	dst.SignalObservedAt = observation.SignalObservedAt
 	dst.LookedUpAt = observation.LookedUpAt
 	dst.LookupSignals = observation.LookupSignals
 	dst.LookupWindows = observation.LookupWindows
@@ -182,18 +206,22 @@ func sanitizePersistedClaudeCooldownSignals(raw map[string]string) map[string]st
 
 // collectQuotaSignals builds the bounded snapshot for a single response.
 func collectQuotaSignals(provider string, headers http.Header) map[string]string {
+	return collectQuotaSignalsWithSourceKeys(provider, headers, nil)
+}
+
+func collectQuotaSignalsWithSourceKeys(provider string, headers http.Header, sourceKeys map[string]string) map[string]string {
 	return collectSignalHeaders(headers, func(key string) string {
 		name := http.CanonicalHeaderKey(strings.TrimSpace(key))
 		if isQuotaSignalHeaderForProvider(provider, name) {
 			return name
 		}
 		return ""
-	}, strings.TrimSpace)
+	}, strings.TrimSpace, sourceKeys)
 }
 
 // RateLimitHeaders selects the raw upstream rate-limit fields shared by desktop request and credential payloads.
 func RateLimitHeaders(headers http.Header) map[string]string {
-	return collectSignalHeaders(headers, rateLimitHeaderName, func(value string) string { return value })
+	return collectSignalHeaders(headers, rateLimitHeaderName, func(value string) string { return value }, nil)
 }
 
 func rateLimitHeaderName(key string) string {
@@ -212,7 +240,7 @@ func rateLimitHeaderName(key string) string {
 	return ""
 }
 
-func collectSignalHeaders(headers http.Header, selectName, normalizeValue func(string) string) map[string]string {
+func collectSignalHeaders(headers http.Header, selectName, normalizeValue func(string) string, sourceKeys map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
@@ -231,6 +259,9 @@ func collectSignalHeaders(headers http.Header, selectName, normalizeValue func(s
 			names = append(names, canonicalKey)
 		}
 		values[canonicalKey] = value
+		if sourceKeys != nil {
+			sourceKeys[canonicalKey] = key
+		}
 	}
 	if len(names) == 0 {
 		return nil
@@ -344,6 +375,7 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	if !source.ObservedAt.IsZero() && !source.ObservedAt.Before(target.ObservedAt) {
 		target.ObservedAt = source.ObservedAt
 		target.Signals = cloneSignals(source.Signals)
+		target.SignalObservedAt = maps.Clone(source.SignalObservedAt)
 	}
 	if !source.LookedUpAt.IsZero() && !source.LookedUpAt.Before(target.LookedUpAt) {
 		target.LookedUpAt = source.LookedUpAt

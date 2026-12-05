@@ -36,7 +36,7 @@ func (m *Manager) observeAttemptHeaders(ctx, streamRequestCtx context.Context, a
 			if current.CredentialVersion == stamp.CredentialVersion && sameRateLimitCredential(current, auth) {
 				changed = current.observeRateLimitHeaders(receipt)
 			}
-			if recorded && current.Quota.ObserveResponseHeadersForProvider(auth.Provider, receipt.Headers, receipt.ReceivedAt) {
+			if recorded && current.Quota.ObserveResponseHeaderTimesForProvider(auth.Provider, receipt.Headers, receipt.HeaderTimes, receipt.ReceivedAt) {
 				changed = true
 			}
 		}

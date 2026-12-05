@@ -82,12 +82,21 @@ func newDesktopUsageHandler(t *testing.T, strategy string) *Handler {
 	cfg := &config.Config{AuthDir: t.TempDir()}
 	cfg.Routing.Strategy = strategy
 	manager.SetConfig(cfg)
+	quota := func(weekly, fiveHour time.Duration) coreauth.QuotaState {
+		headers := make(http.Header)
+		for name, value := range claudeUsageSignals(now.Add(weekly), now.Add(fiveHour)) {
+			headers.Set(name, value)
+		}
+		var quota coreauth.QuotaState
+		quota.ObserveResponseHeadersForProvider("claude", headers, now)
+		return quota
+	}
 	for _, auth := range []*coreauth.Auth{
 		{ID: "late", Index: "idx-late", Provider: "claude", Attributes: map[string]string{"runtime_only": "true", "note": "Work", "weight": "3"},
 			Metadata: map[string]any{"rate_limit_tier": "default_claude_max_5x", "organization_type": "claude_max"},
-			Quota:    coreauth.QuotaState{ObservedAt: now, Signals: claudeUsageSignals(now.Add(72*time.Hour), now.Add(3*time.Hour))}},
+			Quota:    quota(72*time.Hour, 3*time.Hour)},
 		{ID: "soon", Index: "idx-soon", Provider: "claude", Attributes: map[string]string{"runtime_only": "true"},
-			Quota: coreauth.QuotaState{ObservedAt: now, Signals: claudeUsageSignals(now.Add(24*time.Hour), now.Add(2*time.Hour))}},
+			Quota: quota(24*time.Hour, 2*time.Hour)},
 		{ID: "codex-a", Index: "idx-codex", Provider: "codex", Attributes: map[string]string{"runtime_only": "true"}},
 	} {
 		registerAuthForLookupTest(t, manager, auth)

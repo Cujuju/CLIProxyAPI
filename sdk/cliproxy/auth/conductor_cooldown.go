@@ -1940,7 +1940,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders, _, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
+		responseHeaders, headerTimes, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -2644,9 +2644,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.UpdatedAt = now
 
 		if !result.SkipQuotaObservation {
-			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, receivedAt)
+			auth.Quota.ObserveResponseHeaderTimesForProvider(result.Provider, responseHeaders, headerTimes, receivedAt)
 			if modelState != nil {
-				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, receivedAt)
+				modelState.Quota.ObserveResponseHeaderTimesForProvider(result.Provider, responseHeaders, headerTimes, receivedAt)
 			}
 		}
 

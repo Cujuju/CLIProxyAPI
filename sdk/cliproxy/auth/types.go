@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -373,6 +374,8 @@ type QuotaState struct {
 	// Cooldown transitions must use applyCooldownFields so they cannot replace
 	// this snapshot.
 	Signals map[string]string `json:"signals,omitempty"`
+	// SignalObservedAt stores each signal's header receipt time, keyed by signal name.
+	SignalObservedAt map[string]time.Time `json:"signal_observed_at,omitempty"`
 	// LookedUpAt is when the out-of-band usage lookup snapshot was fetched.
 	LookedUpAt time.Time `json:"looked_up_at,omitempty"`
 	// LookupSignals is the latest usage lookup in the Signals header shape. A lookup
@@ -398,6 +401,7 @@ type RateLimitReading struct {
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
 	copyQuota.Signals = cloneSignals(q.Signals)
+	copyQuota.SignalObservedAt = maps.Clone(q.SignalObservedAt)
 	copyQuota.LookupSignals = cloneSignals(q.LookupSignals)
 	copyQuota.LookupWindows = cloneQuotaWindows(q.LookupWindows)
 	copyQuota.cooldownSignals = cloneSignals(q.cooldownSignals)
