@@ -594,13 +594,14 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	thoughtStarted := false
 	contentStarted := false
 	type devinActiveToolSlot struct {
-		stepIndex   int
-		diagKey     int
-		id          string
-		name        string
-		hasJSON     bool
-		invalidJSON bool
-		invalidArgs strings.Builder
+		stepIndex             int
+		diagKey               int
+		id                    string
+		name                  string
+		hasJSON               bool
+		invalidJSON           bool
+		invalidArgs           strings.Builder
+		invalidArgsReceivedAt time.Time
 	}
 	activeToolSlots := make(map[int]*devinActiveToolSlot)
 	activeCallByID := make(map[string]*devinActiveToolSlot)
@@ -611,6 +612,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	var accumulatedThinking strings.Builder
 	var accumulatedContent strings.Builder
 	var finalUsage *helps.DevinUsage
+	var usageReceivedAt time.Time
 	var accumulatedSignature []byte
 	var signatureType string
 
@@ -972,6 +974,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		if tc.InvalidJSONStr != "" {
 			if patchRequested && (slot.name == "" || helps.IsApplyPatchUpstreamTool(originalReq, slot.name)) {
 				slot.invalidArgs.WriteString(tc.InvalidJSONStr)
+				slot.invalidArgsReceivedAt = receivedAt
 				if slot.name != "" && (slot.hasJSON || !helps.CanBeDevinBareApplyPatchPrefix(slot.invalidArgs.String())) {
 					buffered := slot.invalidArgs.String()
 					slot.invalidArgs.Reset()
@@ -1024,12 +1027,14 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				if slot := activeToolSlots[sIdx]; slot != nil && slot.invalidJSON && slot.invalidArgs.Len() > 0 {
 					rawInvalid := slot.invalidArgs.String()
 					slot.invalidArgs.Reset()
+					receivedAt := frameReceivedAt
 					deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":""}}`))
 					_ = deltaDoc.Set("index", sIdx)
 					if sawEOS && streamErr == nil && ctx.Err() == nil && !slot.hasJSON && slot.name != "" && helps.IsApplyPatchUpstreamTool(originalReq, slot.name) {
 						if wrapped, ok := helps.RecoverDevinBareApplyPatch(rawInvalid); ok {
 							patchDiagnostics.MarkRecovered(slot.diagKey)
 							_ = setDevinStringWithoutHTMLEscapeDoc(deltaDoc, "delta.arguments", wrapped)
+							receivedAt = slot.invalidArgsReceivedAt
 						} else {
 							_ = setDevinStringWithoutHTMLEscapeDoc(deltaDoc, "delta.arguments", rawInvalid)
 							_ = deltaDoc.Set("delta.invalid_json_str", true)
@@ -1038,7 +1043,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						_ = setDevinStringWithoutHTMLEscapeDoc(deltaDoc, "delta.arguments", rawInvalid)
 						_ = deltaDoc.Set("delta.invalid_json_str", true)
 					}
-					if !emitInteractionsEvent(deltaDoc.Bytes()) {
+					if !emitInteractionsEventAt(deltaDoc.Bytes(), receivedAt) {
 						clear(activeToolSlots)
 						clear(activeCallByID)
 						activeCallSlot = nil
@@ -1103,6 +1108,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		if flag&helps.ConnectFlagEndStream != 0 {
 			code, errTrailer := helps.ParseDevinTrailerError(payload)
 			if errTrailer != nil {
+				reporter.MarkOutputTerminalErrorAt(frameReceivedAt)
 				trailerStatus := fmt.Sprintf("trailer_error(%d): %s", code, errTrailer.Error())
 				if patchDiagnostics.HasPatchActivity() {
 					patchErr := applyPatchErr("devin_trailer_error")
@@ -1153,6 +1159,9 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 
 		if frameRes.Usage != nil {
+			if devinTotalInputTokens(frameRes.Usage) != 0 || frameRes.Usage.CompletionTokens != 0 {
+				usageReceivedAt = frameReceivedAt
+			}
 			if reporter != nil {
 				reporter.SetUpstreamID(frameRes.Usage.RequestID)
 			}
@@ -1198,14 +1207,17 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				if finalUsage == nil {
 					finalUsage = &helps.DevinUsage{}
 				}
-				if finalUsage.PromptTokens == 0 {
+				if finalUsage.PromptTokens == 0 && inTok != 0 {
 					finalUsage.PromptTokens = inTok
+					usageReceivedAt = frameReceivedAt
 				}
-				if finalUsage.CompletionTokens == 0 {
+				if finalUsage.CompletionTokens == 0 && outTok != 0 {
 					finalUsage.CompletionTokens = outTok
+					usageReceivedAt = frameReceivedAt
 				}
-				if finalUsage.CachedTokens == 0 {
+				if finalUsage.CachedTokens == 0 && cachedTok != 0 {
 					finalUsage.CachedTokens = cachedTok
+					usageReceivedAt = frameReceivedAt
 				}
 			}
 		}
@@ -1468,7 +1480,18 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 	}
 	completedEvent := completedDoc.Bytes()
-	if !emitInteractionsEvent(completedEvent) {
+	completedReceivedAt := frameReceivedAt
+	if !usageReceivedAt.IsZero() {
+		// The completion combines usage and EOS from separate Connect frames.
+		usageDoc := ojson.NewDoc([]byte(`{}`))
+		_ = usageDoc.SetRaw("usage", ojson.GetBytesNoCopy(completedEvent, "interaction.usage").Raw)
+		helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, usageDoc.Bytes(), usageReceivedAt)
+		terminalDoc := ojson.NewDoc(completedEvent)
+		_ = terminalDoc.Delete("interaction.usage")
+		helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, terminalDoc.Bytes(), frameReceivedAt)
+		completedReceivedAt = time.Time{}
+	}
+	if !emitInteractionsEventAt(completedEvent, completedReceivedAt) {
 		return
 	}
 	completedPublished = true

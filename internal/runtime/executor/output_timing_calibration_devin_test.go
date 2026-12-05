@@ -25,12 +25,14 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 		connectMessageIDField = 1
 	)
 	for _, tc := range []struct {
-		name           string
-		outputs        int
-		preamble, tail time.Duration
-		incomplete     bool
-		rejected       bool
-		status         string
+		name                         string
+		outputs                      int
+		preamble, tail, trailerDelay time.Duration
+		incomplete                   bool
+		rejected                     bool
+		trailerError                 bool
+		barePatch                    bool
+		status                       string
 	}{
 		{name: "short", outputs: calibrationChunkCount, status: usage.OutputTimingMeasured},
 		{name: "metadata_preamble", outputs: calibrationChunkCount, preamble: calibrationDelay, status: usage.OutputTimingMeasured},
@@ -39,6 +41,9 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 		{name: "single_chunk", outputs: 1, status: usage.OutputTimingSingleChunk},
 		{name: "metadata_only", status: usage.OutputTimingNoOutput},
 		{name: "rejected_before_body", rejected: true, status: usage.OutputTimingNoOutput},
+		{name: "delayed_eos_after_usage", outputs: 1, trailerDelay: calibrationDelay, status: usage.OutputTimingSingleChunk},
+		{name: "terminal_error_before_created", trailerError: true, status: usage.OutputTimingNoOutput},
+		{name: "delayed_eos_after_bare_patch", outputs: 1, barePatch: true, trailerDelay: calibrationDelay, status: usage.OutputTimingSingleChunk},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			written := make(chan time.Duration, 1)
@@ -55,6 +60,10 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 					}
 					w.(http.Flusher).Flush()
 				}
+				if tc.trailerError {
+					write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(`{"error":{"code":"permission_denied","message":"model access denied"}}`)))
+					return
+				}
 				write(devinContentTestFrame(connectMessageIDField, "message"))
 				if tc.preamble > 0 {
 					write(devinContentTestFrame(connectSignatureField, "test-signature"))
@@ -69,7 +78,12 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 					if i == 0 {
 						first = last
 					}
-					write(devinContentTestFrame(connectContentField, "text"))
+					if tc.barePatch {
+						const patch = "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch"
+						write(devinPatchFramesWithParseError(patch, "invalid character '*' looking for beginning of value", ""))
+					} else {
+						write(devinContentTestFrame(connectContentField, "text"))
+					}
 				}
 				written <- last.Sub(first)
 				if !tc.incomplete {
@@ -77,6 +91,7 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 					if tc.outputs > 0 {
 						write(buildIssue7442DevinUsageFrame(20, uint64(tc.outputs), 0, 0))
 					}
+					time.Sleep(tc.trailerDelay)
 					write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(`{}`)))
 				}
 			}))
@@ -92,9 +107,14 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 				ID: t.Name(), Provider: "devin",
 				Attributes: map[string]string{"api_key": "test-token", "base_url": server.URL},
 			}
-			result, errStream := NewDevinExecutor(&config.Config{}).ExecuteStream(ctx, auth,
-				cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":[{"role":"user","content":"hello"}]}`)},
-				cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatInteractions})
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":[{"role":"user","content":"hello"}]}`)}
+			opts := cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatInteractions}
+			if tc.barePatch {
+				req.Payload = []byte(task6PatchRequest)
+				opts.SourceFormat = sdktranslator.FormatOpenAIResponse
+				opts.OriginalRequest = req.Payload
+			}
+			result, errStream := NewDevinExecutor(&config.Config{}).ExecuteStream(ctx, auth, req, opts)
 			if tc.rejected {
 				var rejected statusErr
 				if !errors.As(errStream, &rejected) || rejected.StatusCode() != http.StatusTooManyRequests {
@@ -116,6 +136,22 @@ func TestOutputTimingCalibrationDevin(t *testing.T) {
 			timing := requireCalibrationTiming(t, capture.await(t), tc.status, tc.outputs)
 			if tc.incomplete && timing.TerminalMs != nil {
 				t.Errorf("terminal timing without Connect EOS: %s", calibrationTimingSummary(timing))
+			}
+			if tc.trailerError && timing.TerminalMs == nil {
+				t.Errorf("missing terminal timing for first-frame Connect error: %s", calibrationTimingSummary(timing))
+			}
+			if tc.trailerDelay > 0 {
+				if timing.TerminalMs == nil || timing.UsageMs == nil || timing.LastOutputMs == nil {
+					t.Fatalf("missing timing offsets: %s", calibrationTimingSummary(timing))
+				}
+				minGap := calibrationMilliseconds(tc.trailerDelay - calibrationTolerance)
+				if tc.barePatch {
+					if gap := *timing.TerminalMs - *timing.LastOutputMs; gap < minGap {
+						t.Errorf("terminal minus recovered arguments = %.3fms, want at least %.3fms", gap, minGap)
+					}
+				} else if gap := *timing.TerminalMs - *timing.UsageMs; gap < minGap {
+					t.Errorf("terminal minus usage = %.3fms, want at least %.3fms", gap, minGap)
+				}
 			}
 			if tc.status != usage.OutputTimingMeasured {
 				return
