@@ -69,7 +69,7 @@ func TestAntigravityQuotaSummaryBaseURLs(t *testing.T) {
 	if got := antigravityQuotaSummaryBaseURLs(auth); !slices.Equal(got, []string{antigravityModelBaseURLDaily}) {
 		t.Fatalf("explicit daily summary endpoint = %v", got)
 	}
-	auth.Attributes["base_urls"] = "https://first.invalid, https://second.invalid/"
+	auth.Attributes = map[string]string{"base_urls": "https://first.invalid, https://second.invalid/"}
 	if got := antigravityQuotaSummaryBaseURLs(auth); !slices.Equal(got, []string{"https://first.invalid", "https://second.invalid"}) {
 		t.Fatalf("configured summary endpoints = %v", got)
 	}
@@ -131,6 +131,8 @@ func TestAntigravityCapabilityProbe_AccountAndProjectIsolation(t *testing.T) {
 	defer server.Close()
 	svc := &Service{cfg: antigravityDirectAPI(&config.Config{})}
 	a, b := antigravityTestAuth("a", server.URL), antigravityTestAuth("b", server.URL)
+	a.Metadata["refresh_token"] = "refresh-a"
+	b.Metadata["refresh_token"] = "refresh-b"
 	for _, auth := range []*coreauth.Auth{a, b, a, b} {
 		hints := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
 		if len(hints.ModelIDs) != 1 {
@@ -215,6 +217,8 @@ func TestAntigravityCapabilityProbe_FailuresAreAccountScoped(t *testing.T) {
 			svc := &Service{cfg: antigravityDirectAPI(&config.Config{})}
 			bad := antigravityTestAuth("bad", server.URL)
 			good := antigravityTestAuth("good", server.URL)
+			bad.Metadata["refresh_token"] = "refresh-bad"
+			good.Metadata["refresh_token"] = "refresh-good"
 			if hints := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), bad); hints.ModelIDs != nil {
 				t.Fatal("error treated as empty catalog")
 			}

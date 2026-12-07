@@ -237,10 +237,16 @@ func (e *DevinExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, req
 // Execute performs non-streaming execution against the Devin backend.
 func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "devin"); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
-	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+	if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
+		baseModel := thinking.ParseSuffix(req.Model).ModelName
+		decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+		if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+		}
+	} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
@@ -290,10 +296,11 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		return resp, newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth)
+		return resp, e.applyDevinQuotaScope(newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth))
 	}
 
 	interactionsJSON, respLog, errConsume := consumeDevinFramesToInteractionsForAuth(httpResp.Body, req.Model, chatModelUID, auth, helps.ApplyPatchOriginalRequest(req, opts))
+	errConsume = e.modelScopedQuotaError(errConsume)
 	if respLog != nil || len(interactionsJSON) > 0 {
 		logRespBody := helps.BuildDevinUpstreamResponseLogBody(respLog, interactionsJSON)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, logRespBody)
@@ -369,8 +376,8 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 // ExecuteStream performs streaming execution against the Devin backend.
 func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "devin"); errExpand != nil {
-		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
+		return nil, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompactionStream(ctx, auth, req, opts)
@@ -418,7 +425,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		return nil, newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth)
+		return nil, e.applyDevinQuotaScope(newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth))
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -1146,7 +1153,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						return
 					}
 				}
-				trailerErr := devinTrailerStatusError(code, errTrailer.Error(), auth)
+				trailerErr := e.applyDevinQuotaScope(devinTrailerStatusError(code, errTrailer.Error(), auth))
 				event := failedEvent(errTrailer.Error(), fmt.Sprintf("%d", code), frameReceivedAt)
 				publishDevinUsageFailure(ctx, reporter, finalUsage, trailerErr)
 				log.Warnf("devin executor: trailer error (%d): %v", code, errTrailer)
@@ -3130,6 +3137,39 @@ func publishDevinUsageFailure(ctx context.Context, reporter *helps.UsageReporter
 	}
 	_ = usageDoc.Set("usage.total_tokens", totalInput+totalOutput)
 	reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(usageDoc.Bytes()), err)
+}
+
+func (e *DevinExecutor) modelLevelCooling() bool {
+	return e != nil && e.cfg != nil && e.cfg.Devin.ModelLevelCooling
+}
+
+// applyDevinQuotaScope demotes daily/weekly usage quota errors from credential
+// scope to model scope when devin.model-level-cooling is enabled, while keeping
+// the reset-based RetryAfter so metered models still wait for the quota reset.
+func (e *DevinExecutor) applyDevinQuotaScope(err statusErr) statusErr {
+	if !e.modelLevelCooling() || !err.credentialScoped {
+		return err
+	}
+	if err.code != http.StatusTooManyRequests || helps.DevinUsageQuotaExhaustionPeriod(err.msg) == helps.DevinQuotaPeriodNone {
+		return err
+	}
+	err.credentialScoped = false
+	return err
+}
+
+func (e *DevinExecutor) modelScopedQuotaError(err error) error {
+	if !e.modelLevelCooling() || err == nil {
+		return err
+	}
+	var se statusErr
+	if !errors.As(err, &se) {
+		return err
+	}
+	scoped := e.applyDevinQuotaScope(se)
+	if scoped.credentialScoped == se.credentialScoped {
+		return err
+	}
+	return scoped
 }
 
 // devinTrailerStatusError builds the scheduling view of a Connect trailer
