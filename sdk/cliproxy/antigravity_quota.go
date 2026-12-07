@@ -244,7 +244,7 @@ func (s *Service) executeAntigravitySummaryRefresh(ctx context.Context, request 
 	}
 
 	// Catalog fallback must leave the summary worker free for the next scan.
-	fallback := &antigravitySummaryFallback{ctx: request.ctx, probe: req, summary: summary, minCatalogRevision: request.minCatalogRevision}
+	fallback := &antigravitySummaryFallback{ctx: request.ctx, routeKey: key, probe: req, summary: summary, minCatalogRevision: request.minCatalogRevision}
 	s.queueAntigravityRefresh(request.ctx, auth, "", fallback, &s.antigravityRefreshPending, s.executeAntigravityModelRefresh)
 }
 
