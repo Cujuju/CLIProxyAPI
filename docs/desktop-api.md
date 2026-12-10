@@ -442,10 +442,13 @@ the proxy reads it from the socket. Other attempts report `unsupported`.
 - `tier`: optional billed response tier, never inferred from the request.
   Claude `usage.speed` supplies `standard` or `fast`. OpenAI/Codex response
   `service_tier` maps `default` to `standard`, `priority`/`fast` to `fast`,
-  `flex` to `flex`, and `ultrafast` to `ultrafast`. Unknown or absent values are omitted. OpenAI renamed Priority
-  processing to Fast mode; `priority` and `fast` select the same service.
+  `flex` to `flex`, and `ultrafast` to `ultrafast`. Unknown or absent values are
+  omitted. OpenAI renamed Priority processing to Fast mode; `priority` and `fast`
+  select the same service. A response served at Ultrafast reports
+  `service_tier=ultrafast`.
   Sources: [OpenAI cache usage](https://developers.openai.com/api/docs/guides/prompt-caching#usage),
   [OpenAI Fast mode](https://developers.openai.com/api/docs/guides/fast-mode),
+  [OpenAI `Response.service_tier`](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts),
   [Claude fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 - `alias`: optional client-requested model/alias; `model` is the effective upstream
   request model. Keep them separate when displaying requested versus effective routing.
