@@ -33,7 +33,7 @@ func (c *SessionCache) MoveSession(sessionID, authID string, movable map[string]
 			c.bindingSequence++
 			binding.sequence = c.bindingSequence
 		}
-		c.replaceAliasGroupsLocked(authID, group.expiresAt, group.aliases, binding, group)
+		c.replaceAliasGroupsLocked(authID, group.expiresAt, group.aliases, binding, true, group)
 	}
 	return len(matched)
 }

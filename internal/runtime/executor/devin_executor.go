@@ -237,10 +237,16 @@ func (e *DevinExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, req
 // Execute performs non-streaming execution against the Devin backend.
 func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "devin"); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
-	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+	if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
+		baseModel := thinking.ParseSuffix(req.Model).ModelName
+		decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+		if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+		}
+	} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
@@ -290,10 +296,11 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		return resp, newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth)
+		return resp, e.applyDevinQuotaScope(newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth))
 	}
 
 	interactionsJSON, respLog, errConsume := consumeDevinFramesToInteractionsForAuth(httpResp.Body, req.Model, chatModelUID, auth, helps.ApplyPatchOriginalRequest(req, opts))
+	errConsume = e.modelScopedQuotaError(errConsume)
 	if respLog != nil || len(interactionsJSON) > 0 {
 		logRespBody := helps.BuildDevinUpstreamResponseLogBody(respLog, interactionsJSON)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, logRespBody)
@@ -369,8 +376,8 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 // ExecuteStream performs streaming execution against the Devin backend.
 func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "devin"); errExpand != nil {
-		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
+		return nil, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompactionStream(ctx, auth, req, opts)
@@ -404,6 +411,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewDevinHTTPClient(ctx, e.cfg, auth, 0))
+	reporter.BeginOutputTiming(helps.OutputProtocolInteractions)
 	httpResp, errDo := helps.DoHTTP(httpClient, httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -417,7 +425,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		return nil, newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth)
+		return nil, e.applyDevinQuotaScope(newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth))
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -457,7 +465,8 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 	payload := req.Payload
 	isInteractionsSource := opts.SourceFormat == "" || opts.SourceFormat == sdktranslator.FormatInteractions
 	if !isInteractionsSource {
-		translated := sdktranslator.TranslateRequestEnvelope(ctx, opts.SourceFormat, sdktranslator.FormatInteractions, sdktranslator.RequestEnvelope{
+		translateCtx := context.WithValue(ctx, translatorcommon.DevinReasoningReplayKey{}, true)
+		translated := sdktranslator.TranslateRequestEnvelope(translateCtx, opts.SourceFormat, sdktranslator.FormatInteractions, sdktranslator.RequestEnvelope{
 			Format: opts.SourceFormat,
 			Model:  req.Model,
 			Stream: opts.Stream,
@@ -592,13 +601,14 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	thoughtStarted := false
 	contentStarted := false
 	type devinActiveToolSlot struct {
-		stepIndex   int
-		diagKey     int
-		id          string
-		name        string
-		hasJSON     bool
-		invalidJSON bool
-		invalidArgs strings.Builder
+		stepIndex             int
+		diagKey               int
+		id                    string
+		name                  string
+		hasJSON               bool
+		invalidJSON           bool
+		invalidArgs           strings.Builder
+		invalidArgsReceivedAt time.Time
 	}
 	activeToolSlots := make(map[int]*devinActiveToolSlot)
 	activeCallByID := make(map[string]*devinActiveToolSlot)
@@ -652,8 +662,22 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			appendStreamResponseSummary(fmt.Sprintf("read_error: %v", ctx.Err()))
 		}
 	}()
-	var emitInteractionsEvent func(rawJSON []byte) bool
-	emitInteractionsEvent = func(rawJSON []byte) bool {
+	var frameReceivedAt time.Time
+	observedOutputFrames := make(map[time.Time]struct{})
+	observeInteractionsEvent := func(event []byte, receivedAt time.Time, output bool) {
+		if receivedAt.IsZero() {
+			return
+		}
+		if output {
+			if _, observed := observedOutputFrames[receivedAt]; observed {
+				return
+			}
+			observedOutputFrames[receivedAt] = struct{}{}
+		}
+		helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, event, receivedAt)
+	}
+	var emitInteractionsEventAt func(rawJSON []byte, receivedAt time.Time) bool
+	emitInteractionsEventAt = func(rawJSON []byte, receivedAt time.Time) bool {
 		if translationFailed {
 			return false
 		}
@@ -680,7 +704,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			createdDoc := ojson.NewDoc([]byte(`{"event_type":"interaction.created","interaction":{"id":"","model":""}}`))
 			_ = createdDoc.Set("interaction.id", interactionID)
 			_ = createdDoc.Set("interaction.model", req.Model)
-			if !emitInteractionsEvent(createdDoc.Bytes()) {
+			if !emitInteractionsEventAt(createdDoc.Bytes(), receivedAt) {
 				return false
 			}
 		}
@@ -693,6 +717,8 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			helps.AppendAPIResponseChunk(ctx, e.cfg, []byte("=== INTERMEDIATE INTERACTIONS STREAM ===\n"))
 		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, append(append([]byte{}, trimmed...), '\n'))
+		isOutput := eventType == "step.delta" && ojson.GetBytesNoCopy(trimmed, "delta.type").String() != "thought_signature"
+		observeInteractionsEvent(trimmed, receivedAt, isOutput)
 
 		if responseFormat == sdktranslator.FormatInteractions {
 			frame := []byte(fmt.Sprintf("data: %s\n\n", string(trimmed)))
@@ -735,6 +761,22 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			return false
 		}
 		return true
+	}
+	emitInteractionsEvent := func(rawJSON []byte) bool {
+		return emitInteractionsEventAt(rawJSON, frameReceivedAt)
+	}
+	failedEvent := func(message, code string, receivedAt time.Time) []byte {
+		if !createdSent {
+			return nil
+		}
+		failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":""}}`))
+		_ = failedDoc.Set("error.message", message)
+		_ = failedDoc.Set("error.code", code)
+		event := failedDoc.Bytes()
+		if !receivedAt.IsZero() {
+			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, event, receivedAt)
+		}
+		return event
 	}
 
 	emitStreamError := func(err error) {
@@ -784,7 +826,13 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	// the message in client UIs. Post-tool text is flushed immediately upon closing active tools.
 	var postToolBufferedContent []string
 
-	emitContentChunk := func(chunk string) bool {
+	contentDelta := func(index int, chunk string) []byte {
+		deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"text","text":""}}`))
+		_ = deltaDoc.Set("index", index)
+		_ = deltaDoc.Set("delta.text", chunk)
+		return deltaDoc.Bytes()
+	}
+	emitContentChunk := func(chunk string, receivedAt time.Time) bool {
 		if thoughtStarted {
 			stopIdx := thoughtStepIndex
 			if stopIdx < 0 {
@@ -796,7 +844,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				deferredThoughtStops = append(deferredThoughtStops, stopIdx)
 			} else {
 				stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stopIdx)
-				if !emitInteractionsEvent(stopEvent) {
+				if !emitInteractionsEventAt(stopEvent, receivedAt) {
 					return false
 				}
 			}
@@ -804,27 +852,28 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			stepIndex++
 		}
 		if toolCallCount > 0 {
+			// Record text in receipt order even when delivery waits for tools to finish.
+			if reporter != nil {
+				observeInteractionsEvent(contentDelta(stepIndex, chunk), receivedAt, true)
+			}
 			postToolBufferedContent = append(postToolBufferedContent, chunk)
 			return true
 		}
 		if !contentStarted {
 			startEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.start","index":0,"step":{"type":"model_output"}}`), "index", stepIndex)
-			if !emitInteractionsEvent(startEvent) {
+			if !emitInteractionsEventAt(startEvent, receivedAt) {
 				return false
 			}
 			contentStarted = true
 		}
-		deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"text","text":""}}`))
-		_ = deltaDoc.Set("index", stepIndex)
-		_ = deltaDoc.Set("delta.text", chunk)
-		return emitInteractionsEvent(deltaDoc.Bytes())
+		return emitInteractionsEventAt(contentDelta(stepIndex, chunk), receivedAt)
 	}
 
-	emitToolCall := func(tc helps.DevinToolCallDelta, diagKey int) bool {
+	emitToolCall := func(tc helps.DevinToolCallDelta, diagKey int, receivedAt time.Time) bool {
 		tc.ID = helps.EncodeDevinToolCallID(tc.ID)
 		if thoughtStarted {
 			stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stepIndex)
-			if !emitInteractionsEvent(stopEvent) {
+			if !emitInteractionsEventAt(stopEvent, receivedAt) {
 				return false
 			}
 			thoughtStarted = false
@@ -832,7 +881,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 		if contentStarted {
 			stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stepIndex)
-			if !emitInteractionsEvent(stopEvent) {
+			if !emitInteractionsEventAt(stopEvent, receivedAt) {
 				return false
 			}
 			contentStarted = false
@@ -875,7 +924,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			_ = startDoc.Set("step.name", tc.Name)
 			_ = startDoc.Set("step.id", tc.ID)
 			_ = startDoc.Set("step.call_id", tc.ID)
-			if !emitInteractionsEvent(startDoc.Bytes()) {
+			if !emitInteractionsEventAt(startDoc.Bytes(), receivedAt) {
 				return false
 			}
 		} else {
@@ -896,7 +945,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				_ = updateDoc.Set("step.name", slot.name)
 				_ = updateDoc.Set("step.id", slot.id)
 				_ = updateDoc.Set("step.call_id", slot.id)
-				if !emitInteractionsEvent(updateDoc.Bytes()) {
+				if !emitInteractionsEventAt(updateDoc.Bytes(), receivedAt) {
 					return false
 				}
 			}
@@ -909,7 +958,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			if invalidJSON {
 				_ = deltaDoc.Set("delta.invalid_json_str", true)
 			}
-			return emitInteractionsEvent(deltaDoc.Bytes())
+			return emitInteractionsEventAt(deltaDoc.Bytes(), receivedAt)
 		}
 
 		if diagKey >= 0 {
@@ -943,6 +992,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		if tc.InvalidJSONStr != "" {
 			if patchRequested && (slot.name == "" || helps.IsApplyPatchUpstreamTool(originalReq, slot.name)) {
 				slot.invalidArgs.WriteString(tc.InvalidJSONStr)
+				slot.invalidArgsReceivedAt = receivedAt
 				if slot.name != "" && (slot.hasJSON || !helps.CanBeDevinBareApplyPatchPrefix(slot.invalidArgs.String())) {
 					buffered := slot.invalidArgs.String()
 					slot.invalidArgs.Reset()
@@ -995,12 +1045,14 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				if slot := activeToolSlots[sIdx]; slot != nil && slot.invalidJSON && slot.invalidArgs.Len() > 0 {
 					rawInvalid := slot.invalidArgs.String()
 					slot.invalidArgs.Reset()
+					receivedAt := frameReceivedAt
 					deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":""}}`))
 					_ = deltaDoc.Set("index", sIdx)
 					if sawEOS && streamErr == nil && ctx.Err() == nil && !slot.hasJSON && slot.name != "" && helps.IsApplyPatchUpstreamTool(originalReq, slot.name) {
 						if wrapped, ok := helps.RecoverDevinBareApplyPatch(rawInvalid); ok {
 							patchDiagnostics.MarkRecovered(slot.diagKey)
 							_ = setDevinStringWithoutHTMLEscapeDoc(deltaDoc, "delta.arguments", wrapped)
+							receivedAt = slot.invalidArgsReceivedAt
 						} else {
 							_ = setDevinStringWithoutHTMLEscapeDoc(deltaDoc, "delta.arguments", rawInvalid)
 							_ = deltaDoc.Set("delta.invalid_json_str", true)
@@ -1009,7 +1061,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						_ = setDevinStringWithoutHTMLEscapeDoc(deltaDoc, "delta.arguments", rawInvalid)
 						_ = deltaDoc.Set("delta.invalid_json_str", true)
 					}
-					if !emitInteractionsEvent(deltaDoc.Bytes()) {
+					if !emitInteractionsEventAt(deltaDoc.Bytes(), receivedAt) {
 						clear(activeToolSlots)
 						clear(activeCallByID)
 						activeCallSlot = nil
@@ -1038,10 +1090,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			}
 			contentStarted = true
 			for _, chunk := range postToolBufferedContent {
-				deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"text","text":""}}`))
-				_ = deltaDoc.Set("index", stepIndex)
-				_ = deltaDoc.Set("delta.text", chunk)
-				if !emitInteractionsEvent(deltaDoc.Bytes()) {
+				if !emitInteractionsEventAt(contentDelta(stepIndex, chunk), time.Time{}) {
 					postToolBufferedContent = nil
 					return false
 				}
@@ -1070,12 +1119,14 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			log.Warnf("devin executor: stream read error: %v", errRead)
 			break
 		}
+		frameReceivedAt = time.Now()
 		streamFrameCount++
 
 		// EOS Trailer
 		if flag&helps.ConnectFlagEndStream != 0 {
 			code, errTrailer := helps.ParseDevinTrailerError(payload)
 			if errTrailer != nil {
+				reporter.MarkOutputTerminalErrorAt(frameReceivedAt)
 				trailerStatus := fmt.Sprintf("trailer_error(%d): %s", code, errTrailer.Error())
 				if patchDiagnostics.HasPatchActivity() {
 					patchErr := applyPatchErr("devin_trailer_error")
@@ -1102,17 +1153,13 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						return
 					}
 				}
-				trailerErr := devinTrailerStatusError(code, errTrailer.Error(), auth)
+				trailerErr := e.applyDevinQuotaScope(devinTrailerStatusError(code, errTrailer.Error(), auth))
+				event := failedEvent(errTrailer.Error(), fmt.Sprintf("%d", code), frameReceivedAt)
 				publishDevinUsageFailure(ctx, reporter, finalUsage, trailerErr)
 				log.Warnf("devin executor: trailer error (%d): %v", code, errTrailer)
 				helps.RecordAPIResponseError(ctx, e.cfg, trailerErr)
 				appendStreamResponseSummary(fmt.Sprintf("trailer_error(%d): %s", code, errTrailer.Error()))
-				if createdSent {
-					failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":""}}`))
-					_ = failedDoc.Set("error.message", errTrailer.Error())
-					_ = failedDoc.Set("error.code", fmt.Sprintf("%d", code))
-					_ = emitInteractionsEvent(failedDoc.Bytes())
-				}
+				_ = emitInteractionsEventAt(event, time.Time{})
 				emitStreamError(trailerErr)
 				return
 			}
@@ -1129,7 +1176,9 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			lastStopReason = frameRes.StopReason
 		}
 
+		hasFrameUsage := false
 		if frameRes.Usage != nil {
+			hasFrameUsage = devinTotalInputTokens(frameRes.Usage) != 0 || frameRes.Usage.CompletionTokens != 0
 			if reporter != nil {
 				reporter.SetUpstreamID(frameRes.Usage.RequestID)
 			}
@@ -1175,16 +1224,25 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				if finalUsage == nil {
 					finalUsage = &helps.DevinUsage{}
 				}
-				if finalUsage.PromptTokens == 0 {
+				if finalUsage.PromptTokens == 0 && inTok != 0 {
 					finalUsage.PromptTokens = inTok
+					hasFrameUsage = true
 				}
-				if finalUsage.CompletionTokens == 0 {
+				if finalUsage.CompletionTokens == 0 && outTok != 0 {
 					finalUsage.CompletionTokens = outTok
+					hasFrameUsage = true
 				}
-				if finalUsage.CachedTokens == 0 {
+				if finalUsage.CachedTokens == 0 && cachedTok != 0 {
 					finalUsage.CachedTokens = cachedTok
+					hasFrameUsage = true
 				}
 			}
+		}
+		if hasFrameUsage {
+			usageDoc := ojson.NewDocString(`{}`)
+			_ = usageDoc.Set("usage.total_input_tokens", devinTotalInputTokens(finalUsage))
+			_ = usageDoc.Set("usage.total_output_tokens", finalUsage.CompletionTokens)
+			helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolInteractions, usageDoc.Bytes(), frameReceivedAt)
 		}
 		if len(frameRes.DeltaSignature) > 0 {
 			accumulatedSignature = append(accumulatedSignature, frameRes.DeltaSignature...)
@@ -1229,9 +1287,20 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			}
 		}
 
-		// Emit thinking signature delta targeting the thought step
-		if len(frameRes.DeltaSignature) > 0 {
-			if thoughtStepIndex == -1 && !contentStarted {
+		// Responses may receive the signature type in a separate frame.
+		lateType := responseFormat == sdktranslator.FormatOpenAIResponse && frameRes.DeltaSignatureType != "" && thoughtStepIndex >= 0 && responseThoughtSignatures[thoughtStepIndex] != ""
+		if len(frameRes.DeltaSignature) > 0 || lateType {
+			if thoughtStepIndex == -1 && (!contentStarted || responseFormat == sdktranslator.FormatOpenAIResponse) {
+				// A signature-only thought can follow an already-open message.
+				if contentStarted {
+					stopDoc := ojson.NewDocString(`{"event_type":"step.stop"}`)
+					_ = stopDoc.Set("index", stepIndex)
+					if !emitInteractionsEvent(stopDoc.Bytes()) {
+						return
+					}
+					contentStarted = false
+					stepIndex++
+				}
 				thoughtStepIndex = stepIndex
 				startEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.start","index":0,"step":{"type":"thought"}}`), "index", stepIndex)
 				if !emitInteractionsEvent(startEvent) {
@@ -1246,14 +1315,16 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			sigDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":""}}`))
 			_ = sigDoc.Set("index", targetIdx)
 			sig := string(frameRes.DeltaSignature)
+			sigType := frameRes.DeltaSignatureType
 			if responseFormat == sdktranslator.FormatOpenAIResponse {
 				// The Responses translator accepts complete signatures, not fragments.
 				responseThoughtSignatures[targetIdx] += sig
 				sig = responseThoughtSignatures[targetIdx]
+				sigType = signatureType
 			}
 			_ = sigDoc.Set("delta.signature", sig)
-			if frameRes.DeltaSignatureType != "" {
-				_ = sigDoc.Set("delta.signature_type", frameRes.DeltaSignatureType)
+			if sigType != "" {
+				_ = sigDoc.Set("delta.signature_type", sigType)
 			}
 			if !emitInteractionsEvent(sigDoc.Bytes()) {
 				return
@@ -1266,11 +1337,12 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			if thoughtStarted {
 				capturedTC := tc
 				capturedKey := diagKey
+				receivedAt := frameReceivedAt
 				pendingActions = append(pendingActions, func() bool {
-					return emitToolCall(capturedTC, capturedKey)
+					return emitToolCall(capturedTC, capturedKey, receivedAt)
 				})
 			} else {
-				if !emitToolCall(tc, diagKey) {
+				if !emitToolCall(tc, diagKey, frameReceivedAt) {
 					return
 				}
 			}
@@ -1282,12 +1354,12 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			chunk := contentBuf.Feed([]byte(frameRes.ContentText))
 			if chunk != "" {
 				if thoughtStarted && (!streamContentEarly || len(pendingActions) > 0) {
-					capturedChunk := chunk
+					receivedAt := frameReceivedAt
 					pendingActions = append(pendingActions, func() bool {
-						return emitContentChunk(capturedChunk)
+						return emitContentChunk(chunk, receivedAt)
 					})
 				} else {
-					if !emitContentChunk(chunk) {
+					if !emitContentChunk(chunk, frameReceivedAt) {
 						return
 					}
 				}
@@ -1345,14 +1417,11 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		} else {
 			errOut = newDevinTruncatedStreamError(fmt.Sprintf("devin upstream stream read error: %v", streamErr), streamErr)
 		}
+		event := failedEvent(streamErr.Error(), "stream_read_error", time.Time{})
 		publishDevinUsageFailure(ctx, reporter, finalUsage, errOut)
 		helps.RecordAPIResponseError(ctx, e.cfg, errOut)
 		appendStreamResponseSummary(fmt.Sprintf("read_error: %v", streamErr))
-		if createdSent {
-			failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":"stream_read_error"}}`))
-			_ = failedDoc.Set("error.message", streamErr.Error())
-			_ = emitInteractionsEvent(failedDoc.Bytes())
-		}
+		_ = emitInteractionsEventAt(event, time.Time{})
 		emitStreamError(errOut)
 		return
 	}
@@ -1367,14 +1436,11 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		} else {
 			truncErr = newDevinTruncatedStreamError(msg, nil)
 		}
+		event := failedEvent(msg, "stream_truncated", time.Time{})
 		publishDevinUsageFailure(ctx, reporter, finalUsage, truncErr)
 		helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
 		appendStreamResponseSummary("premature_eof_before_eos")
-		if createdSent {
-			failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":"stream_truncated"}}`))
-			_ = failedDoc.Set("error.message", msg)
-			_ = emitInteractionsEvent(failedDoc.Bytes())
-		}
+		_ = emitInteractionsEventAt(event, time.Time{})
 		emitStreamError(truncErr)
 		return
 	}
@@ -1383,16 +1449,13 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	// so dead upstream slots fail over across credentials and fallback layers without cooling.
 	if isDevinEmptyCompletion(hasGeneratedOutput, lastStopReason, finalUsage) {
 		emptyErr := newDevinEmptyCompletionError()
+		event := failedEvent(emptyErr.Error(), "empty_completion", frameReceivedAt)
 		publishDevinUsageFailure(ctx, reporter, finalUsage, emptyErr)
 		if ctx.Err() == nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, emptyErr)
 		}
 		appendStreamResponseSummary("empty_completion")
-		if createdSent {
-			failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":"empty_completion"}}`))
-			_ = failedDoc.Set("error.message", emptyErr.Error())
-			_ = emitInteractionsEvent(failedDoc.Bytes())
-		}
+		_ = emitInteractionsEventAt(event, time.Time{})
 		emitStreamError(emptyErr)
 		return
 	}
@@ -1440,7 +1503,10 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 	}
 	completedEvent := completedDoc.Bytes()
-	if !emitInteractionsEvent(completedEvent) {
+	terminalDoc := ojson.NewDoc(completedEvent)
+	_ = terminalDoc.Delete("interaction.usage")
+	observeInteractionsEvent(terminalDoc.Bytes(), frameReceivedAt, false)
+	if !emitInteractionsEventAt(completedEvent, time.Time{}) {
 		return
 	}
 	completedPublished = true
@@ -1839,6 +1905,9 @@ func consumeDevinFramesToInteractionsForAuth(body io.Reader, model, chatModelUID
 			sigStr := string(accumulatedSignature)
 			_ = thoughtDoc.Set("signature", sigStr)
 			_ = thoughtDoc.Set("thought_signature", sigStr)
+			if signatureType != "" {
+				_ = thoughtDoc.Set("signature_type", signatureType)
+			}
 		}
 		steps = append(steps, thoughtDoc.Bytes())
 	}
@@ -2051,8 +2120,15 @@ func parseInteractionsPayload(payload, originalRequest []byte) (
 				// If previous prompt was assistant, attach thinking; otherwise append assistant prompt
 				text := extractInteractionsStepText(step)
 				sigStr := firstNonEmpty(step.Get("signature").String(), step.Get("thought_signature").String())
-				sigBytes, sigType := parseSignatureBytes(sigStr)
-				if len(prompts) > 0 && prompts[len(prompts)-1].Source == 2 {
+				var sigBytes []byte
+				var sigType string
+				openAI := step.Get("signature_type").String() == "openai" && internalsignature.IsDevinOpenAIReasoningSignature(sigStr)
+				if openAI {
+					sigBytes, sigType = []byte(sigStr), "openai"
+				} else {
+					sigBytes, sigType = parseSignatureBytes(sigStr)
+				}
+				if len(prompts) > 0 && prompts[len(prompts)-1].Source == 2 && !(openAI && len(prompts[len(prompts)-1].Signature) > 0) {
 					if prompts[len(prompts)-1].Thinking != "" {
 						prompts[len(prompts)-1].Thinking += "\n\n" + text
 					} else {
@@ -3061,6 +3137,39 @@ func publishDevinUsageFailure(ctx context.Context, reporter *helps.UsageReporter
 	}
 	_ = usageDoc.Set("usage.total_tokens", totalInput+totalOutput)
 	reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(usageDoc.Bytes()), err)
+}
+
+func (e *DevinExecutor) modelLevelCooling() bool {
+	return e != nil && e.cfg != nil && e.cfg.Devin.ModelLevelCooling
+}
+
+// applyDevinQuotaScope demotes daily/weekly usage quota errors from credential
+// scope to model scope when devin.model-level-cooling is enabled, while keeping
+// the reset-based RetryAfter so metered models still wait for the quota reset.
+func (e *DevinExecutor) applyDevinQuotaScope(err statusErr) statusErr {
+	if !e.modelLevelCooling() || !err.credentialScoped {
+		return err
+	}
+	if err.code != http.StatusTooManyRequests || helps.DevinUsageQuotaExhaustionPeriod(err.msg) == helps.DevinQuotaPeriodNone {
+		return err
+	}
+	err.credentialScoped = false
+	return err
+}
+
+func (e *DevinExecutor) modelScopedQuotaError(err error) error {
+	if !e.modelLevelCooling() || err == nil {
+		return err
+	}
+	var se statusErr
+	if !errors.As(err, &se) {
+		return err
+	}
+	scoped := e.applyDevinQuotaScope(se)
+	if scoped.credentialScoped == se.credentialScoped {
+		return err
+	}
+	return scoped
 }
 
 // devinTrailerStatusError builds the scheduling view of a Connect trailer

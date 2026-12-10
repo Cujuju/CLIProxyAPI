@@ -5,6 +5,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/managementv8"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // registerManagementV8Routes defines the v8 contract independently of v0.
@@ -13,6 +15,8 @@ func (s *Server) registerManagementV8Routes() {
 	const prefix = "/v8/management"
 	s.engine.GET(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.GetOAuthCallbackV8)
 	s.engine.POST(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.PostOAuthCallbackV8)
+	// Claim authenticates with the single-use handoff token rather than the previous supervisor password.
+	s.engine.POST(prefix+"/server/claim", s.managementAvailabilityMiddleware(), s.mgmt.ClaimServer)
 
 	v8 := s.engine.Group(prefix)
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {
@@ -27,8 +31,10 @@ func (s *Server) registerManagementV8Routes() {
 		v8.Handle(method, "/config/*path", s.mgmt.ConfigV8)
 	}
 
+	v8.GET("/server/server-id", s.mgmt.GetServerID)
 	v8.GET("/server/latest-version", s.mgmt.GetLatestVersion)
 	v8.POST("/server/shutdown", s.mgmt.ShutdownServer)
+	v8.POST("/server/handoff", s.mgmt.HandoffServer)
 	v8.GET("/server/lockouts", s.mgmt.GetLockouts)
 	v8.DELETE("/server/lockouts", s.mgmt.DeleteLockouts)
 	v8.GET("/usage/windows", s.mgmt.GetUsageWindows)
@@ -41,6 +47,15 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/routing/move-session", s.mgmt.MoveSession)
 	v8.POST("/requests/api-call", s.mgmt.APICall)
 	v8.POST("/routing/cooldown/reset", s.mgmt.ResetQuota)
+	mgmtV8 := s.mgmtV8
+	if mgmtV8 == nil {
+		var authMgr *coreauth.Manager
+		if s.handlers != nil {
+			authMgr = s.handlers.AuthManager
+		}
+		mgmtV8 = managementv8.NewHandler(authMgr)
+	}
+	v8.DELETE("/routing/session-affinity", mgmtV8.DeleteSessionAffinity)
 	v8.GET("/routing/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
 	v8.POST("/models/refresh", s.mgmt.RefreshModelDefinitions)

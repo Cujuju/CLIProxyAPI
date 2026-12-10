@@ -2,6 +2,7 @@ package logging
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -34,10 +35,31 @@ type responseStatusHolder struct {
 }
 
 type responseHeadersHolder struct {
-	mu      sync.RWMutex
-	headers http.Header
+	mu          sync.RWMutex
+	headers     http.Header
+	headerTimes map[string]time.Time
 	// receivedAt is when headers last arrived; a stream reports its result long after.
 	receivedAt time.Time
+}
+
+var responseHeadersSequence atomic.Uint64
+
+// ResponseHeaderStamp orders wire receipts even when the clock returns the same time.
+type ResponseHeaderStamp struct {
+	At       time.Time
+	Sequence uint64
+}
+
+func StampResponseHeaders() ResponseHeaderStamp {
+	return ResponseHeaderStamp{At: time.Now(), Sequence: responseHeadersSequence.Add(1)}
+}
+
+// ResponseHeadersReceipt pairs an incoming batch with the complete headers for its attempt.
+type ResponseHeadersReceipt struct {
+	Batch, Headers http.Header
+	HeaderTimes    map[string]time.Time // Receipt time of each entry in Headers.
+	ReceivedAt     time.Time
+	Sequence       uint64 // Orders receipts when the clock returns the same time.
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -119,6 +141,18 @@ func SetResponseStatus(ctx context.Context, status int) {
 }
 
 func SetResponseHeaders(ctx context.Context, headers http.Header) {
+	recordResponseHeaders(ctx, headers, headers, false, ResponseHeaderStamp{})
+}
+
+// MergeResponseHeaders adds headers observed after the initial HTTP response,
+// such as quota metadata delivered in a websocket event.
+func MergeResponseHeaders(ctx context.Context, headers http.Header) {
+	if len(headers) != 0 {
+		recordResponseHeaders(ctx, headers, headers, true, ResponseHeaderStamp{})
+	}
+}
+
+func recordResponseHeaders(ctx context.Context, headers, batch http.Header, merge bool, stamp ResponseHeaderStamp) {
 	if ctx == nil {
 		return
 	}
@@ -126,39 +160,44 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
+	observer, _ := ctx.Value(responseHeadersObserverKey{}).(func(ResponseHeadersReceipt))
 	holder.mu.Lock()
-	holder.headers = cloneHTTPHeader(headers)
-	holder.receivedAt = time.Now()
-	snapshot, at := cloneHTTPHeader(holder.headers), holder.receivedAt
-	holder.mu.Unlock()
-	notifyResponseHeaders(ctx, snapshot, at)
-}
-
-// MergeResponseHeaders adds headers observed after the initial HTTP response,
-// such as quota metadata delivered in a websocket event.
-func MergeResponseHeaders(ctx context.Context, headers http.Header) {
-	if ctx == nil || len(headers) == 0 {
-		return
+	if stamp.At.IsZero() {
+		stamp = StampResponseHeaders()
 	}
-	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
-	if !ok || holder == nil {
-		return
-	}
-	holder.mu.Lock()
-	if holder.headers == nil {
-		holder.headers = make(http.Header, len(headers))
+	holder.receivedAt = stamp.At
+	if !merge {
+		holder.headers = nil
+		holder.headerTimes = nil
 	}
 	for key, values := range headers {
-		canonicalKey := http.CanonicalHeaderKey(key)
-		if canonicalKey == "" {
-			continue
+		// Replacement keeps keys as received; merging canonicalizes so frames overwrite each other.
+		name := key
+		if merge {
+			if name = http.CanonicalHeaderKey(key); name == "" {
+				continue
+			}
 		}
-		holder.headers[canonicalKey] = append([]string(nil), values...)
+		if holder.headers == nil {
+			holder.headers = make(http.Header, len(headers))
+			holder.headerTimes = make(map[string]time.Time, len(headers))
+		}
+		holder.headers[name] = append([]string(nil), values...)
+		holder.headerTimes[name] = stamp.At
 	}
-	holder.receivedAt = time.Now()
-	snapshot, at := cloneHTTPHeader(holder.headers), holder.receivedAt
+	if observer == nil {
+		holder.mu.Unlock()
+		return
+	}
+	receipt := ResponseHeadersReceipt{
+		Batch:       cloneHTTPHeader(batch),
+		Headers:     cloneHTTPHeader(holder.headers),
+		HeaderTimes: maps.Clone(holder.headerTimes),
+		ReceivedAt:  stamp.At,
+		Sequence:    stamp.Sequence,
+	}
 	holder.mu.Unlock()
-	notifyResponseHeaders(ctx, snapshot, at)
+	observer(receipt)
 }
 
 func GetResponseStatus(ctx context.Context) int {
@@ -183,6 +222,20 @@ func GetResponseHeaders(ctx context.Context) http.Header {
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
 	return cloneHTTPHeader(holder.headers)
+}
+
+// GetResponseHeadersWithTime returns the headers, their individual receipt times, and the latest receipt time atomically.
+func GetResponseHeadersWithTime(ctx context.Context) (http.Header, map[string]time.Time, time.Time) {
+	if ctx == nil {
+		return nil, nil, time.Time{}
+	}
+	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
+	if !ok || holder == nil {
+		return nil, nil, time.Time{}
+	}
+	holder.mu.RLock()
+	defer holder.mu.RUnlock()
+	return cloneHTTPHeader(holder.headers), maps.Clone(holder.headerTimes), holder.receivedAt
 }
 
 // GetResponseHeadersReceivedAt returns when the response headers last arrived; zero when none did.

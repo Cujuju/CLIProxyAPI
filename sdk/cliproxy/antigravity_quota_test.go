@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,8 +47,12 @@ func TestAntigravitySummarySupersedesNewerCatalogSnapshot(t *testing.T) {
 		t.Fatalf("stale credential error = %v, want %v", err, coreauth.ErrQuotaLookupCredentialChanged)
 	}
 	current, _ := manager.GetByID(auth.ID)
-	if !reflect.DeepEqual(current.Quota.LookupWindows, summary) || !current.Quota.LookedUpAt.Equal(catalogAt) {
-		t.Fatalf("stored quota = %+v, want summary windows with timestamp %s", current.Quota, catalogAt)
+	wantSummary := slices.Clone(summary)
+	for i := range wantSummary {
+		wantSummary[i].ObservedAt = summaryAt
+	}
+	if !reflect.DeepEqual(current.Quota.LookupWindows, wantSummary) || !current.Quota.LookedUpAt.Equal(catalogAt) {
+		t.Fatalf("stored quota = %+v, want summary observed at %s and lookup at %s", current.Quota, summaryAt, catalogAt)
 	}
 }
 
@@ -157,7 +162,7 @@ func TestAntigravityQuotaLookupPublicationOrder(t *testing.T) {
 }
 
 func TestAntigravityUsageLookupRequiresAccessToken(t *testing.T) {
-	lookup := (&Service{}).NewAntigravityUsageLookup()
+	lookup := (&Service{cfg: antigravityDirectAPI(nil)}).NewAntigravityUsageLookup()
 	auth := &coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{"email": "oauth@example.com"}}
 	if lookup.Eligible(auth) {
 		t.Error("OAuth credential without an access token is eligible")
@@ -209,7 +214,7 @@ func TestAntigravityUsageLookup(t *testing.T) {
 			}))
 			defer server.Close()
 			manager := coreauth.NewManager(nil, nil, nil)
-			svc := &Service{coreManager: manager}
+			svc := &Service{cfg: antigravityDirectAPI(nil), coreManager: manager}
 			auth, err := manager.Register(t.Context(), antigravityTestAuth("usage", server.URL))
 			if err != nil {
 				t.Fatal(err)
@@ -270,7 +275,7 @@ func TestAntigravityUsageLookupSharesProbeTimestamp(t *testing.T) {
 	}))
 	defer server.Close()
 	manager := coreauth.NewManager(nil, nil, nil)
-	svc := &Service{coreManager: manager}
+	svc := &Service{cfg: antigravityDirectAPI(nil), coreManager: manager}
 	auth, err := manager.Register(t.Context(), antigravityTestAuth("usage-shared-timestamp", server.URL))
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +329,7 @@ func TestAntigravityUsageLookupKeepsSnapshotWithoutQuota(t *testing.T) {
 	defer server.Close()
 
 	manager := coreauth.NewManager(nil, nil, nil)
-	svc := &Service{coreManager: manager}
+	svc := &Service{cfg: antigravityDirectAPI(nil), coreManager: manager}
 	auth, err := manager.Register(t.Context(), antigravityTestAuth("usage-no-quota", server.URL))
 	if err != nil {
 		t.Fatal(err)

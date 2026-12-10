@@ -94,6 +94,8 @@ type Record struct {
 	Failed      bool
 	Fail        Failure
 	Detail      Detail
+	// OutputTiming describes observed streaming output when available.
+	OutputTiming *OutputTiming
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
 	ResponseHeaders http.Header
 }
@@ -159,6 +161,7 @@ type Detail struct {
 	ToolUsageDetails         *ToolUsageDetails
 	Iterations               *[]IterationUsage
 	CostDetails              *CostDetails
+	Measurements             *[]Measurement
 	Speed                    string
 	InferenceGeo             string
 	UpstreamServiceTier      string
@@ -807,6 +810,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	}
 	record.SessionKind = NormalizeSessionKind(record.SessionKind, record.SessionID, record.ParentSessionID)
 	ctx = WithCapturedIdentity(ctx, record.APIKey, record.AccessProvider, record.IsNativeKey)
+	if record.Detail.Measurements != nil {
+		record.Detail.Measurements = MeasurementsPtr(record.Detail.MeasurementSlice())
+	}
 	// ensure worker is running even if Start was not called explicitly
 	m.Start(context.Background())
 	m.mu.Lock()
@@ -849,7 +855,11 @@ func (m *Manager) dispatch(item queueItem) {
 		if plugin == nil {
 			continue
 		}
-		safeInvoke(plugin, item.ctx, item.record)
+		delivery := item.record
+		if delivery.Detail.Measurements != nil {
+			delivery.Detail.Measurements = MeasurementsPtr(delivery.Detail.MeasurementSlice())
+		}
+		safeInvoke(plugin, item.ctx, delivery)
 	}
 }
 

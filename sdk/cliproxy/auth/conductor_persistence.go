@@ -230,6 +230,9 @@ func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
 	err := m.persist(ctx, saved)
 	m.mu.Lock()
 	mergeAuthSaveDelta(auth, before, saved, true)
+	if len(auth.RateLimitReading.Headers) != 0 && !sameRateLimitCredential(before, auth) {
+		auth.RateLimitReading = RateLimitReading{}
+	}
 	return err
 }
 
@@ -244,7 +247,7 @@ func mergeAuthSaveDelta(target, before, after *Auth, preserveConcurrent bool) {
 	for i := 0; i < dst.NumField(); i++ {
 		field := dst.Type().Field(i)
 		switch field.Name {
-		case "ID", "RegistrationEpoch", "CredentialVersion", "Generation",
+		case "ID", "RegistrationEpoch", "CredentialVersion", "Generation", "RateLimitReading",
 			"RejectedAccessToken", "RejectedSIWCAccessToken",
 			"RejectedRefreshToken", "RejectedSIWCRefreshToken", "RenewalWarnedRefreshToken",
 			"RequiresSignIn", "RefreshError", "RenewalEventAt",
@@ -315,6 +318,18 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if !after.credentialRetryAfter.Equal(before.credentialRetryAfter) && (!preserveConcurrent || target.credentialRetryAfter.Equal(before.credentialRetryAfter)) {
 		target.credentialRetryAfter = after.credentialRetryAfter
 	}
+	if !after.authCredentialRebindUntil.Equal(before.authCredentialRebindUntil) && (!preserveConcurrent || target.authCredentialRebindUntil.Equal(before.authCredentialRebindUntil)) {
+		target.authCredentialRebindUntil = after.authCredentialRebindUntil
+	}
+	if !after.nonAuthCredentialRetryAfter.Equal(before.nonAuthCredentialRetryAfter) && (!preserveConcurrent || target.nonAuthCredentialRetryAfter.Equal(before.nonAuthCredentialRetryAfter)) {
+		target.nonAuthCredentialRetryAfter = after.nonAuthCredentialRetryAfter
+	}
+	if !cooldownErrorEqual(after.nonAuthCredentialLastError, before.nonAuthCredentialLastError) && (!preserveConcurrent || cooldownErrorEqual(target.nonAuthCredentialLastError, before.nonAuthCredentialLastError)) {
+		target.nonAuthCredentialLastError = cloneError(after.nonAuthCredentialLastError)
+	}
+	if !after.nonAuthCredentialRebindUntil.Equal(before.nonAuthCredentialRebindUntil) && (!preserveConcurrent || target.nonAuthCredentialRebindUntil.Equal(before.nonAuthCredentialRebindUntil)) {
+		target.nonAuthCredentialRebindUntil = after.nonAuthCredentialRebindUntil
+	}
 	if !after.nonQuotaCooldownUntil.Equal(before.nonQuotaCooldownUntil) && (!preserveConcurrent || target.nonQuotaCooldownUntil.Equal(before.nonQuotaCooldownUntil)) {
 		target.nonQuotaCooldownUntil = after.nonQuotaCooldownUntil
 	}
@@ -340,6 +355,10 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 		target.nonQuotaForceCooldownUntil = time.Time{}
 		target.credQuotaForceUntil = time.Time{}
 		target.credentialRetryAfter = time.Time{}
+		target.authCredentialRebindUntil = time.Time{}
+		target.nonAuthCredentialRetryAfter = time.Time{}
+		target.nonAuthCredentialLastError = nil
+		target.nonAuthCredentialRebindUntil = time.Time{}
 		target.nonQuotaCooldownUntil = time.Time{}
 	}
 }
@@ -430,10 +449,36 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		return false, false
 	}
 	mergeAuthSaveDelta(updated, existingBeforeSave, current, false)
-	if current.Generation > updated.Generation {
-		updated.Generation = current.Generation
-	}
+	preserveManagerOwnedRuntimeState(updated, current)
 	m.auths[id] = updated.Clone()
 	m.mu.Unlock()
 	return true, false
+}
+
+// preserveManagerOwnedRuntimeState copies live manager-owned runtime fields
+// skipped by mergeAuthSaveDelta from current onto target so metadata-only
+// saves never roll back concurrent revocation, rejection, or verification updates.
+func preserveManagerOwnedRuntimeState(target, current *Auth) {
+	if target == nil || current == nil {
+		return
+	}
+	if current.CredentialVersion > target.CredentialVersion {
+		target.CredentialVersion = current.CredentialVersion
+	}
+	if current.Generation > target.Generation {
+		target.Generation = current.Generation
+	}
+	target.RejectedAccessToken = current.RejectedAccessToken
+	target.RejectedSIWCAccessToken = current.RejectedSIWCAccessToken
+	target.RejectedRefreshToken = current.RejectedRefreshToken
+	target.RejectedSIWCRefreshToken = current.RejectedSIWCRefreshToken
+	target.RenewalWarnedRefreshToken = current.RenewalWarnedRefreshToken
+	target.RequiresSignIn = current.RequiresSignIn
+	target.RefreshError = cloneError(current.RefreshError)
+	target.RenewalEventAt = current.RenewalEventAt
+	target.AdoptedAt = current.AdoptedAt
+	target.InferenceVerified = current.InferenceVerified
+	target.LastInferenceVerifiedAt = current.LastInferenceVerifiedAt
+	target.RenewalVerified = current.RenewalVerified
+	target.LastRenewalVerifiedAt = current.LastRenewalVerifiedAt
 }

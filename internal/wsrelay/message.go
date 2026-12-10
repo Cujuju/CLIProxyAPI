@@ -1,10 +1,14 @@
 package wsrelay
 
+import "time"
+
 // Message represents the JSON payload exchanged with websocket clients.
 type Message struct {
 	ID      string         `json:"id"`
 	Type    string         `json:"type"`
 	Payload map[string]any `json:"payload,omitempty"`
+
+	receivedAt time.Time
 }
 
 const (

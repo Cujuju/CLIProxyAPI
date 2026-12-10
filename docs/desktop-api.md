@@ -46,6 +46,42 @@ counted.
 - `POST /server/shutdown`: replies `202 {"status":"shutting down"}`, then stops
   the proxy as SIGINT does. `403` when the TCP peer or resolved client IP is not
   loopback, even with `allow-remote: true`.
+- `POST /server/handoff`: starts a bounded supervisor handoff lease so the
+  desktop app can restart or update without stopping the proxy. Loopback only
+  and requires the active supervisor password (`403` for remote callers or
+  non-supervisor management keys). Optional JSON body `{"grace_ms":60000}`:
+  omitted or `0` defaults to `60000`; positive values clamp to `[100, 300000]`;
+  malformed JSON or negative `grace_ms` returns `400`; `503` if shutdown already
+  started. The server generates a random 256-bit hex `handoff_token` and suspends
+  `-parent-pid` exit termination for the grace window; if unclaimed when the
+  lease expires, the proxy shuts down gracefully. Replies
+  `200 {"status":"handoff_pending","handoff_token":"…","grace_ms":60000,"expires_at":"…"}`.
+- `POST /server/claim`: completes a pending handoff from the replacement
+  desktop process. Loopback only (`403` otherwise). Authenticates directly with
+  the single-use `handoff_token` in constant time (no management key header
+  required). Body `{"handoff_token":"…","supervisor_password":"<>=32 chars>","parent_pid":12345}`.
+  Returns `400` on invalid JSON, a short or whitespace-bounded `supervisor_password`,
+  or `parent_pid <= 0`; `401` (`"invalid or expired handoff token"`) if no lease
+  is active, the lease expired, or the token does not match; `409` if
+  `parent_pid` cannot be watched (keeping the lease active for retry). On
+  success, atomically consumes the lease, rotates the in-memory supervisor
+  password to `supervisor_password`, cancels the lease expiry timer, re-arms
+  `-parent-pid` monitoring to `parent_pid`, and replies
+  `200 {"status":"claimed","parent_pid":12345}`.
+
+## GET /plugins
+
+In v8, a registered plugin's entry includes `config_error` when a reload
+rejects the new configuration or fails and restores the previous one. The
+previous configuration stays in effect. The field contains the raw error
+message and disappears on the next accepted configuration.
+
+The top-level v8 `config_generation` counter advances after the host publishes
+reload outcomes. Read it before writing `plugins.configs.<id>` to `config.yaml`,
+poll `/plugins` until it changes, then read that plugin's `config_error`.
+A reload that read `config.yaml` before your write but finishes after it also
+advances the counter, so a write landing during another reload can be
+acknowledged early; the next reload reports its outcome.
 
 ## Routing
 
@@ -125,9 +161,10 @@ The legacy setting name is retained for existing configurations.
       "next_pick": true,
       "can_refresh": true,
       "windows": [
-        {"key": "five_hour", "label": "5-hour", "used_percent": 12, "resets_at": "2026-10-25T18:00:00Z", "status": "allowed", "duration_seconds": 18000, "scoped": false, "reset_cadence": "on_use"},
-        {"key": "seven_day", "label": "Weekly", "used_percent": 41, "resets_at": "2026-10-29T09:00:00Z", "status": "allowed_warning", "duration_seconds": 604800, "scoped": false, "reset_cadence": "fixed"},
-        {"key": "seven_day_fable", "label": "Weekly · Fable", "used_percent": 100, "resets_at": "2026-10-30T09:00:00Z", "status": "rejected", "duration_seconds": 604800, "scoped": true, "reset_cadence": "fixed"}
+        {"key": "five_hour", "label": "5-hour", "used_percent": 12, "resets_at": "2026-10-25T18:00:00Z", "status": "allowed", "disabled_reason": null, "duration_seconds": 18000, "scoped": false, "reset_cadence": "on_use", "observed_at": "2026-10-25T12:00:00Z"},
+        {"key": "seven_day", "label": "Weekly", "used_percent": 41, "resets_at": "2026-10-29T09:00:00Z", "status": "allowed_warning", "disabled_reason": null, "duration_seconds": 604800, "scoped": false, "reset_cadence": "fixed", "observed_at": "2026-10-25T11:52:00Z"},
+        {"key": "seven_day_fable", "label": "Weekly · Fable", "used_percent": 100, "resets_at": "2026-10-30T09:00:00Z", "status": "rejected", "disabled_reason": null, "duration_seconds": 604800, "scoped": true, "reset_cadence": "fixed", "observed_at": "2026-10-25T12:00:00Z"},
+        {"key": "overage", "label": "Overage", "used_percent": null, "resets_at": null, "status": "rejected", "disabled_reason": "org_level_disabled", "duration_seconds": null, "scoped": true, "reset_cadence": null, "observed_at": "2026-10-25T12:00:00Z"}
       ]
     }
   ]
@@ -163,6 +200,10 @@ The legacy setting name is retained for existing configurations.
   `null` before the first lookup, when the account reports none (Claude: not
   eligible), and for other providers.
 - `observed_at`: time of the latest usage snapshot, else `null`.
+- `rate_limit_headers` holds the latest batch of rate-limit headers received
+  from a model attempt, including stream metadata. Its receipt time is
+  `rate_limit_headers_observed_at` (UTC RFC3339). Both are optional. The entire
+  reading is replaced together and remains available after a limit resets.
 - `next_pick`: the credential the strategy would choose for a new conversation
   within its provider. Rotating strategies (`round-robin`) mark none.
   Config-file credentials are ranked but not listed, so a provider may have no
@@ -177,6 +218,26 @@ The legacy setting name is retained for existing configurations.
   with the first request after the reset) or `null` (unknown: Codex, Devin).
   Claude and Antigravity report `on_use` for 5-hour and `fixed` for weekly
   summary windows. Codex reports `on_use` for its account-wide 5-hour window.
+  `disabled_reason`: the provider's raw reason the window is unavailable, else
+  `null`. Claude sends it on its `overage` window, from
+  `Anthropic-Ratelimit-Unified-Overage-Disabled-Reason`. Seen values are
+  `org_level_disabled`, `org_spend_cap_reached`, `out_of_credits` and
+  `member_zero_credit_limit`. The list is open-ended. A status-only
+  `rejected` overage window doesn't say whether extra usage is off or capped;
+  this field does.
+  `observed_at`: when this window's reading was taken (RFC 3339 UTC), else `null`.
+  Claude and Codex merge response headers with the slower usage lookup, so one
+  credential's windows can carry different times. Within a response, each
+  window carries the receipt time of the header or Codex stream frame that
+  reported its `used_percent` (or its `status` when it has none); a later frame
+  that omits a window does not advance that window's time. The credential-level
+  `observed_at` is the newest snapshot time and can be newer than every
+  window's. A spent window that a partial lookup omits keeps its earlier time.
+  When a lookup's higher `used_percent` is kept over a newer header for the
+  same period, the window carries the lookup's time. `null` means unknown:
+  Devin windows, or a spent Claude or Codex window carried over from a
+  cooldown that recorded no time. For Devin, use the credential's
+  `observed_at`; for Claude and Codex it may be newer than the reading.
   An unstarted `on_use` window has `resets_at: null`. Codex and Antigravity
   can report a reset a full window away before the window starts. Credentials
   without reported windows return `[]`.
@@ -192,11 +253,31 @@ Body `{"auth_index": "3f2a9c"}` refreshes one eligible credential. An empty
 body runs all registered lookups. The built-in Claude, Codex and Antigravity lookups
 refresh enabled OAuth credentials, with 2s between requests within each lookup.
 A Codex lookup reads ChatGPT's usage document, so its windows and reset credits
-appear without Codex traffic. Antigravity reads `retrieveUserQuotaSummary`.
-The primary Gemini buckets are account-wide and use the labels `5-hour`
-(18,000 seconds) and `Weekly` (604,800 seconds). Other buckets are scoped.
-When the summary is empty or unsupported, `fetchAvailableModels` supplies
-scoped model quotas, including weekly quotas when available.
+appear without Codex traffic.
+
+Antigravity defaults to quota-only mode (`oauth.providers.antigravity.direct-api`
+unset or `false`). The proxy never calls Google's Cloud Code API as the
+Antigravity client: no executor, models, routing, token refresh, probes or
+login. Antigravity credentials stay listed for quota only. Quota comes from the
+official CLI, `agy -p /usage --output-format json` (`agy` on the proxy's
+PATH), which starts no model turn. The CLI reports only the account it is signed
+into, so exactly one enabled Antigravity OAuth credential must exist; with more,
+every one gets an error and nothing is recorded. The proxy refreshes it every 5
+minutes, with backoff after failures, and on each `POST /usage/refresh`. Runs
+happen off every request path at below-normal CPU priority. `GET
+/usage/windows` and model requests never wait on a run. `POST /usage/refresh`
+waits for one (about 3s, alongside the other lookups); arriving during a run,
+it shares that run's result.
+Turning `direct-api` off stops every new Antigravity call; one already in
+flight when it flips (a login exchanging its code, a probe) still finishes.
+
+With `direct-api: true`, Antigravity reads `retrieveUserQuotaSummary`. When the
+summary is empty or unsupported, `fetchAvailableModels` supplies scoped model
+quotas, including weekly quotas when available.
+
+In both modes the primary Gemini buckets are account-wide and use the labels
+`5-hour` (18,000 seconds) and `Weekly` (604,800 seconds). Other buckets are
+scoped.
 
 Returns the `GET /usage/windows` shape, plus
 `"errors": {"<id>": "<message>"}` for failed lookups.
@@ -299,9 +380,48 @@ upstream attempt, successful or failed:
 {"at":"…","request_id":"…","selection_id":"…","provider":"claude","model":"…",
  "auth_id":"…","auth_index":"3f2a9c","stream":true,"failed":false,"status_code":0,
  "latency_ms":5400,"ttft_ms":900,"input_tokens":1200,"output_tokens":300,"cached_tokens":0,
- "cache_creation_tokens":0,"session_id":"claude:ac980658-…"}
+ "cache_creation_tokens":0,"session_id":"claude:ac980658-…",
+ "output_timing":{"version":1,"status":"measured","first_output_ms":900.123,
+  "last_output_ms":5350.321,"output_events":55,"first_event_ms":750.216,
+  "terminal_ms":5390.011,"usage_ms":5380.519,"generated_tokens":300,
+  "first_output_tokens":null,"interval_tokens":null,
+  "interval_token_basis":"unavailable","interval_tokens_reason":"first_output_usage_unreported",
+  "hidden_reasoning":"absent"}}
 ```
 
+`output_timing` is present on every request event. Offsets use the same
+monotonic start as `latency_ms` and report milliseconds rounded to the nearest
+microsecond. They measure when the proxy read each frame, including upstream
+buffering and network delay. Hidden reasoning and engine timestamps require
+provider telemetry for direct measurement.
+
+Streaming attempts are measured for Claude Messages, Gemini generateContent
+(Gemini API, Vertex AI, Antigravity, AI Studio), Gemini Interactions (Gemini
+API, Vertex AI, Devin), OpenAI-compatible chat, Codex Responses (HTTP and
+WebSocket), xAI (HTTP and WebSocket), Kimi (chat and Responses), Meta, Copilot
+(chat, Responses and Messages routes), and plugin executors whose native output
+is one of those protocols. WebSocket and relay transports stamp each frame when
+the proxy reads it from the socket. Other attempts report `unsupported`.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Integer schema version, currently `1`. |
+| `status` | `unsupported` for non-stream or unwired attempts, `no_output` for a wired stream with zero output frames, `incomplete` for output without a successful terminal or after a terminal error or failed attempt, `single_chunk` for one output frame on a successful stream, and `measured` for two or more on a successful stream. |
+| `first_output_ms`, `last_output_ms` | First and last substantive output frame offsets, or `null`. Offsets can be negative on a Codex duplex automatic follow-up whose frames arrived before its attempt record started; the span stays valid. |
+| `output_events` | Number of substantive output frames, including text, refusal, tool-call content, reasoning text and supported media deltas. A substantive Responses `.done` frame counts only before any output has been seen. |
+| `first_event_ms`, `terminal_ms`, `usage_ms` | Offsets of the first frame (including metadata), first terminal frame, and last frame carrying usage, respectively. Each is `null` if unknown. A frame can carry both output and terminal or usage information. |
+| `generated_tokens` | Final generated token count, including reasoning, from `token_breakdown.output.total_tokens`, or `null` when unavailable. |
+| `first_output_tokens` | Cumulative generated tokens reported on the first output frame, or `null` when unavailable. |
+| `interval_tokens` | Estimated generated tokens in `(first_output_ms, last_output_ms]`, or `null` when unavailable. |
+| `interval_token_basis` | `cumulative_usage_delta` subtracts the first output frame's count from the last output frame's count, using the final published count when the last output frame lacks usage. `unavailable` applies when the interval cannot be computed. |
+| `interval_tokens_reason` | Omitted when the interval is available. Otherwise `not_measured`, `first_output_usage_unreported`, `final_usage_unreported`, or `ambiguous_usage` when the cumulative count decreased. |
+| `hidden_reasoning` | `present` for opaque reasoning or a positive reasoning count without raw reasoning text. `absent` for a reported zero, a positive count accompanied by raw reasoning text, or a Claude stream with output but neither reported reasoning usage nor thinking blocks. `unknown` otherwise, including Gemini streams without a reported thought count. |
+
+- `rate_limit_headers` maps lower-case header names to raw string values from
+  this attempt's upstream response. It includes `retry-after`, `x-ratelimit-*`,
+  `anthropic-ratelimit-requests-*`, `anthropic-ratelimit-tokens-*`,
+  `anthropic-ratelimit-*-tokens-*`, `anthropic-ratelimit-unified-fallback`
+  and `anthropic-ratelimit-unified-fallback-percentage`. It is omitted when empty.
 - `upstream_id`: optional provider response ID: Claude `message.id`,
   OpenAI/Codex `response.id` or chat completion `id`, Gemini `responseId`.
   Join it to Claude Code `message.id` or Codex `response_id` in local logs.
@@ -360,7 +480,19 @@ upstream attempt, successful or failed:
   `codex:<thread id>`, with `:agent:<id>` for subagents); omitted when the client sends none.
 - `user_agent`: the client request's User-Agent header, naming the program that sent it
   (e.g. `claude-cli/…`, `codex_cli_rs/…`); omitted when the client sends none.
-- `event: resync`: the reader fell behind; reload `GET /usage/windows`.
+- `event: ready` (with `id: <boot>-<cursor>`): emitted on connect. Each
+  `event: request` carries a per-boot monotonic `id: <boot>-<N>` (where `<boot>`
+  is random per proxy process so restarts never collide) and is kept in an
+  in-memory ring buffer of `1024` events even while no SSE client is connected.
+  Reconnecting with `Last-Event-ID: <boot>-<N>` replays every missed `request`
+  event after `<N>` in order; if `<boot>` differs, `<N>` fell behind the ring,
+  `<N>` is ahead of the proxy, or the header is malformed, the stream emits
+  `event: resync` and advances `id` to the current cursor.
+- `event: resync` (with `id: <boot>-<cursor>`): request events were evicted from
+  the `1024`-event replay ring before this reader caught up (or `Last-Event-ID`
+  did not match this proxy boot); reload `GET /usage/windows` and advance the
+  saved cursor. Live channel bursts within the ring recover directly from the
+  ring buffer without emitting `resync`.
 - `event: usage` (data `{}`): a lookup or live upstream response recorded windows; reload
   `GET /usage/windows`. Updates before the reader catches up share one event.
 - `: keep-alive` comment lines every 15s.
@@ -439,4 +571,4 @@ Opt-in downstream capture requires `SPILLWAY_CAPTURE_DIR` and a persistent 32-by
 - `POST /observability/captures/ack` with `{epoch,sequence}` releases only events through a consumer's durable commit. Invalid epochs/future cursors return 400. GET never deletes content. Consumers must retry an acknowledgement after restart even if their next page is empty.
 - `DELETE /observability/captures` is explicit user Clear: stops active recording, removes backlog and rotates epoch. It is separate from disable and never runs automatically.
 
-Journal polling and recording renewal retry failed terminal commits without requiring restart. Restart appends partial terminal events for unfinished streams and retains their committed bytes. Storage failures are explicit and inference continues; failed capture must not be reported complete. Missing keys or corrupt journals fail recovery without replacing them. Reusable journal pages remain allocated after acknowledgement. Clients must store original bytes and metadata before acknowledgement and verify direction counts/hashes and message boundaries before calling a finalized capture complete.
+Journal polling and recording renewal retry failed terminal commits without requiring restart, without locking healthy active streams or waiting on in-flight writes. Concurrent stream flushes group-commit into shared bbolt transactions without per-commit freelist sync, and canceled lease/ack/clear requests abort instead of queuing behind policy locks. Restart appends partial terminal events for unfinished streams and retains their committed bytes. Storage failures are explicit and inference continues; failed capture must not be reported complete. Missing keys or corrupt journals fail recovery without replacing them. Drained journals compact when bloated and explicit clear compacts immediately to reclaim disk space. Clients must store original bytes and metadata before acknowledgement and verify direction counts/hashes and message boundaries before calling a finalized capture complete.

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -177,6 +178,21 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	reporter.StartResponseTTFT()
 	wsResp, err := e.relay.NonStream(ctx, authID, wsReq)
 	if err != nil {
+		if wsResp != nil {
+			if wsResp.Status > 0 {
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, wsResp.Status, wsResp.Headers.Clone())
+			}
+			if len(wsResp.Body) > 0 {
+				reporter.MarkFirstResponseByte()
+				helps.AppendAPIResponseChunk(ctx, e.cfg, wsResp.Body)
+				reporter.ObserveResponseModel(wsResp.Body)
+				gemDetail := helps.ParseGeminiUsage(wsResp.Body)
+				helps.ApplyGeminiRequestImageConfig(&gemDetail, body.payload)
+				helps.RecordAPIResponseError(ctx, e.cfg, err)
+				reporter.PublishFailureWithDetail(ctx, gemDetail, err)
+				return resp, err
+			}
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
@@ -190,7 +206,20 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, wsResp.Status, wsResp.Body); errClear != nil {
 			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 		}
-		return resp, statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
+		err = statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
+		if len(wsResp.StreamBody) > 0 || len(wsResp.Body) > 0 {
+			gemDetail := helps.ParseGeminiUsage(wsResp.StreamBody)
+			if len(wsResp.StreamBody) > 0 {
+				reporter.ObserveResponseModel(wsResp.StreamBody)
+			}
+			if gemDetail.TotalTokens == 0 && gemDetail.InputTokens == 0 && gemDetail.OutputTokens == 0 && len(wsResp.Body) > 0 {
+				reporter.ObserveResponseModel(wsResp.Body)
+				gemDetail = helps.ParseGeminiUsage(wsResp.Body)
+			}
+			helps.ApplyGeminiRequestImageConfig(&gemDetail, body.payload)
+			reporter.PublishFailureWithDetail(ctx, gemDetail, err)
+		}
+		return resp, err
 	}
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	reporter.ObserveResponseModel(wsResp.Body)
@@ -282,6 +311,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			cancelStream()
 		}
 	}()
+	reporter.BeginOutputTiming(helps.OutputProtocolGemini)
 	wsStream, err := e.relay.Stream(streamCtx, authID, wsReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -306,11 +336,20 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			helps.AppendAPIResponseChunk(ctx, e.cfg, firstEvent.Payload)
 			errBody.Write(firstEvent.Payload)
 		}
-		if firstEvent.Type == wsrelay.MessageTypeStreamEnd {
-			if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBody.Bytes()); errClear != nil {
+		publishNon2xxStreamFailure := func() error {
+			errBytes := errBody.Bytes()
+			if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBytes); errClear != nil {
 				logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 			}
-			return nil, statusErr{code: firstEvent.Status, msg: errBody.String()}
+			statusError := statusErr{code: firstEvent.Status, msg: errBody.String()}
+			streamUsage := observeAIStudioRelayUsageBody(errBytes, body.payload, reporter)
+			if !streamUsage.PublishFailure(ctx, reporter, statusError) {
+				reporter.PublishFailure(ctx, statusError)
+			}
+			return statusError
+		}
+		if firstEvent.Type == wsrelay.MessageTypeStreamEnd {
+			return nil, publishNon2xxStreamFailure()
 		}
 		for event := range wsStream {
 			if event.Err != nil {
@@ -334,16 +373,31 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 				break
 			}
 		}
-		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBody.Bytes()); errClear != nil {
-			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
-		}
-		return nil, statusErr{code: firstEvent.Status, msg: errBody.String()}
+		return nil, publishNon2xxStreamFailure()
 	}
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(body.replayScope, body.replayRequestPayload)
+	out := e.consumeStream(ctx, cancelStream, req, opts, body, translatedReq, reporter, replayAccumulator, firstEvent, wsStream)
+	return &cliproxyexecutor.StreamResult{Headers: firstEvent.Headers.Clone(), Chunks: out}, nil
+}
+
+func (e *AIStudioExecutor) consumeStream(
+	ctx context.Context,
+	cancelStream context.CancelFunc,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	body translatedPayload,
+	translatedReq []byte,
+	reporter *helps.UsageReporter,
+	replayAccumulator *antigravityReasoningReplayAccumulator,
+	firstEvent wsrelay.StreamEvent,
+	wsStream <-chan wsrelay.StreamEvent,
+) <-chan cliproxyexecutor.StreamChunk {
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func(first wsrelay.StreamEvent) {
 		defer close(out)
-		defer cancelStream()
+		if cancelStream != nil {
+			defer cancelStream()
+		}
 		defer reporter.EnsurePublished(ctx)
 		responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 		originalRequest := opts.OriginalRequest
@@ -353,7 +407,30 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, body.toFormat, responseFormat, originalRequest)
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(body.payload)
+		var relayFrames helps.RelaySSEBuffer
+		observeRelayPayloadsForUsage := func(payloads [][]byte) {
+			for _, payload := range payloads {
+				for _, frame := range splitRelayFrames(payload) {
+					reporter.ObserveResponseModel(frame)
+					streamUsage.ObserveGeminiStream(frame)
+				}
+			}
+		}
+		observePendingRelayUsage := func() {
+			observeRelayPayloadsForUsage(relayFrames.Finish())
+		}
+		publishStreamFailure := func(failureErr error) {
+			observePendingRelayUsage()
+			if !streamUsage.PublishFailure(ctx, reporter, failureErr) {
+				reporter.PublishFailure(ctx, failureErr)
+			}
+		}
 		defer streamUsage.Publish(ctx, reporter)
+		defer func() {
+			if ctx != nil && ctx.Err() != nil {
+				publishStreamFailure(ctx.Err())
+			}
+		}()
 		var streamErr error
 		defer func() {
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
@@ -368,7 +445,6 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 		}
 		helps.InitializeApplyPatchStream(ctx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, &param)
 		metadataLogged := false
-		var relayFrames helps.RelaySSEBuffer
 		zeroOutputGuard := helps.NewGeminiZeroOutputStreamGuard(false, responseFormat)
 		failZeroOutput := func(finishReason string) bool {
 			streamErr = newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
@@ -399,15 +475,22 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			}
 			return !helps.StopApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		}
-		processRelayFrames := func(payloads [][]byte) bool {
+		processRelayFrames := func(payloads [][]byte, receivedAt time.Time) bool {
+			// Time every frame read in this batch before a blocking downstream send can cancel delivery.
 			for _, payload := range payloads {
 				for _, frame := range splitRelayFrames(payload) {
+					helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, helps.JSONPayload(frame), receivedAt)
+				}
+			}
+			for _, payload := range payloads {
+				for _, frame := range splitRelayFrames(payload) {
+					rawPayload := helps.JSONPayload(frame)
 					if replayAccumulator != nil {
 						replayAccumulator.ObserveSSELine(frame)
 					}
 					reporter.ObserveResponseModel(frame)
 					streamUsage.ObserveGeminiStream(frame)
-					if len(helps.JSONPayload(frame)) == 0 {
+					if len(rawPayload) == 0 {
 						continue
 					}
 					shells, action, finishReason := zeroOutputGuard.Observe(frame)
@@ -439,8 +522,10 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			}
 			return true
 		}
+		// Frames flushed at stream end were completed by the last chunk that fed the buffer.
+		var lastChunkAt time.Time
 		finishStream := func() {
-			if !processRelayFrames(relayFrames.Finish()) {
+			if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
 				return
 			}
 			shells, action, finishReason := zeroOutputGuard.Finalize()
@@ -492,11 +577,16 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 		}
 		processEvent := func(event wsrelay.StreamEvent) bool {
 			if event.Err != nil {
+				// Only peer-sent error frames carry a receipt stamp; session loss is not a terminal frame.
+				if event.Type == wsrelay.MessageTypeError && !event.ReceivedAt.IsZero() {
+					reporter.MarkOutputTerminalErrorAt(event.ReceivedAt)
+				}
+				observePendingRelayUsage()
 				if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
 					return false
 				}
 				helps.RecordAPIResponseError(ctx, e.cfg, event.Err)
-				reporter.PublishFailure(ctx, event.Err)
+				publishStreamFailure(event.Err)
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Err: fmt.Errorf("wsrelay: %v", event.Err)}:
 				case <-ctx.Done():
@@ -514,12 +604,21 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 				if len(event.Payload) > 0 {
 					reporter.MarkFirstResponseByte()
 					helps.AppendAPIResponseChunk(ctx, e.cfg, event.Payload)
-					if !processRelayFrames(relayFrames.Feed(event.Payload)) {
+					lastChunkAt = event.ReceivedAt
+					if ctx != nil && ctx.Err() != nil {
+						observeRelayPayloadsForUsage(relayFrames.Feed(event.Payload))
+						break
+					}
+					if !processRelayFrames(relayFrames.Feed(event.Payload), event.ReceivedAt) {
 						return false
 					}
 					break
 				}
 			case wsrelay.MessageTypeStreamEnd:
+				if ctx != nil && ctx.Err() != nil {
+					publishStreamFailure(ctx.Err())
+					return false
+				}
 				finishStream()
 				return false
 			case wsrelay.MessageTypeHTTPResp:
@@ -538,16 +637,25 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 					}
 					errResponse := statusErr{code: event.Status, msg: string(event.Payload)}
 					helps.RecordAPIResponseError(ctx, e.cfg, errResponse)
-					reporter.PublishFailure(ctx, errResponse)
+					publishStreamFailure(errResponse)
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Err: errResponse}:
 					case <-ctx.Done():
 					}
 					return false
 				}
-				if !processRelayFrames(relayFrames.Finish()) {
+				if ctx != nil && ctx.Err() != nil {
+					if len(event.Payload) > 0 {
+						reporter.ObserveResponseModel(event.Payload)
+						streamUsage.Observe(helps.ParseGeminiUsage(event.Payload), true)
+					}
+					publishStreamFailure(ctx.Err())
 					return false
 				}
+				if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
+					return false
+				}
+				helps.ObserveOutputFrameAt(reporter, helps.OutputProtocolGemini, event.Payload, event.ReceivedAt)
 				reporter.ObserveResponseModel(event.Payload)
 				streamUsage.Observe(helps.ParseGeminiUsage(event.Payload), true)
 				shells, action, finishReason := zeroOutputGuard.Observe(event.Payload)
@@ -602,11 +710,12 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 				finishStream()
 				return false
 			case wsrelay.MessageTypeError:
+				observePendingRelayUsage()
 				if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
 					return false
 				}
 				helps.RecordAPIResponseError(ctx, e.cfg, event.Err)
-				reporter.PublishFailure(ctx, event.Err)
+				publishStreamFailure(event.Err)
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Err: fmt.Errorf("wsrelay: %v", event.Err)}:
 				case <-ctx.Done():
@@ -623,22 +732,37 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 				return
 			}
 		}
-		if ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
-			_, action, finishReason := zeroOutputGuard.Finalize()
-			if action == helps.GeminiZeroOutputEmitErrorThenFail {
+		if ctx.Err() == nil {
+			if !processRelayFrames(relayFrames.Finish(), lastChunkAt) {
+				return
+			}
+			shells, action, finishReason := zeroOutputGuard.Finalize()
+			switch action {
+			case helps.GeminiZeroOutputFailNow:
+				failZeroOutput(finishReason)
+				return
+			case helps.GeminiZeroOutputEmitErrorThenFail:
 				errFrame := zeroOutputGuard.AbnormalFrame()
 				if len(errFrame) == 0 {
 					errFrame = []byte("[DONE]")
 				}
-				_ = emitRelayFrame(errFrame)
+				if !emitRelayFrame(errFrame) {
+					return
+				}
+				failZeroOutput(finishReason)
+				return
+			default:
+				for _, shell := range shells {
+					if !emitRelayFrame(shell) {
+						return
+					}
+				}
 			}
-			failZeroOutput(finishReason)
-			return
 		}
 		_ = helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 	}(firstEvent)
-	return &cliproxyexecutor.StreamResult{Headers: firstEvent.Headers.Clone(), Chunks: out}, nil
+	return out
 }
 
 // CountTokens counts tokens for the given request using the AI Studio API.
@@ -842,6 +966,28 @@ func (e *AIStudioExecutor) buildEndpoint(model, action, alt string) string {
 // lines; event:, id:, retry: and comment lines carry nothing they use, and a frame without data, a keep-alive comment, is dropped),
 // each frame ending with the blank line. A chunk that starts anything else (a bare or pretty-printed JSON value, "[DONE]") is one
 // frame as it is, never cut.
+func observeAIStudioRelayUsageBody(rawBody, requestPayload []byte, reporter *helps.UsageReporter) helps.StreamUsageBuffer {
+	var streamUsage helps.StreamUsageBuffer
+	streamUsage.SetRequestPayload(requestPayload)
+	if len(rawBody) == 0 {
+		return streamUsage
+	}
+	var relayFrames helps.RelaySSEBuffer
+	for _, payload := range relayFrames.Feed(rawBody) {
+		for _, frame := range splitRelayFrames(payload) {
+			reporter.ObserveResponseModel(frame)
+			streamUsage.ObserveGeminiStream(frame)
+		}
+	}
+	for _, payload := range relayFrames.Finish() {
+		for _, frame := range splitRelayFrames(payload) {
+			reporter.ObserveResponseModel(frame)
+			streamUsage.ObserveGeminiStream(frame)
+		}
+	}
+	return streamUsage
+}
+
 func splitRelayFrames(payload []byte) [][]byte {
 	trimmed := bytes.TrimLeft(payload, " \t\r\n")
 	if !startsWithSSEField(trimmed) {

@@ -12,6 +12,38 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
+type streamEndRegistrationProbe struct {
+	context.Context
+	registered bool
+}
+
+func (p *streamEndRegistrationProbe) Done() <-chan struct{} {
+	p.registered = true
+	return nil
+}
+
+func TestRawStreamReceiptLeavesQuotaEndUnregistered(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: "raw-only", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &streamEndRegistrationProbe{Context: t.Context()}
+	ctx := m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(t.Context()), request, a, nil)
+	queued := logging.StampResponseHeaders()
+	newer := logging.StampResponseHeaders()
+	logging.MergeResponseHeaderBatch(ctx, nil, http.Header{"Retry-After": {"5"}}, newer)
+	logging.MergeResponseHeaderBatch(ctx, nil, http.Header{"Retry-After": {"326"}}, queued)
+	current, _ := m.GetByID(a.ID)
+	if request.registered || current.RateLimitReading.Headers["retry-after"] != "5" || !current.RateLimitReading.ObservedAt.Equal(newer.At) {
+		t.Fatal("a later-delivered raw-only receipt must preserve the newer reading and leave quota response end unregistered")
+	}
+	logging.SetResponseHeaders(ctx, nil)
+	if !request.registered {
+		t.Fatal("an empty transport header snapshot must still register response end")
+	}
+}
+
 func TestStreamQuotaVisibleBeforeCompletion(t *testing.T) {
 	for _, provider := range []string{"claude", "codex-http", "codex-websocket"} {
 		t.Run(provider, func(t *testing.T) {
@@ -44,7 +76,7 @@ func TestStreamQuotaVisibleBeforeCompletion(t *testing.T) {
 				}
 				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 			}}
-			_, err = m.executeStreamAttempt(ctx, executor, a, cliproxyexecutor.Request{}, cliproxyexecutor.Options{Stream: true})
+			_, err = m.executeStreamAttempt(ctx, ctx, executor, a, cliproxyexecutor.Request{}, cliproxyexecutor.Options{Stream: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -74,13 +106,73 @@ func TestStreamQuotaVisibleBeforeCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamQuotaWindowReceiptTimes(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: "codex-window-receipts", Provider: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := context.Background()
+	ctx := m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(request), request, a, nil)
+	t1 := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	t2, t3, t4 := t1.Add(time.Minute), t1.Add(2*time.Minute), t1.Add(3*time.Minute)
+	receive := func(at time.Time, headers http.Header) {
+		stamp := logging.StampResponseHeaders()
+		stamp.At = at
+		logging.MergeResponseHeaderBatch(ctx, headers, headers, stamp)
+	}
+	receive(t1, http.Header{
+		"X-Codex-Primary-Used-Percent":        {"42"},
+		"X-Codex-Primary-Window-Minutes":      {"300"},
+		"X-Codex-Primary-Reset-After-Seconds": {"3600"},
+	})
+	receive(t2, http.Header{"X-Codex-Credits-Balance": {"20"}})
+	receive(t3, http.Header{
+		"X-Codex-Secondary-Used-Percent":   {"30"},
+		"X-Codex-Secondary-Window-Minutes": {"10080"},
+		"X-Codex-Secondary-Reset-At":       {"2026-01-08T00:00:00Z"},
+	})
+	assertWindows := func(primaryAt, snapshotAt time.Time) {
+		t.Helper()
+		current, _ := m.GetByID(a.ID)
+		windows := QuotaWindows(current, snapshotAt)
+		if len(windows) != 2 || windows[0].Key != "primary" || windows[1].Key != "secondary" {
+			t.Fatalf("quota windows = %+v, want primary and secondary", windows)
+		}
+		primary, secondary := windows[0], windows[1]
+		if primary.UsedPercent == nil || *primary.UsedPercent != 42 {
+			t.Fatalf("primary quota = %+v, want 42%%", primary)
+		}
+		if !primary.ObservedAt.Equal(primaryAt) {
+			t.Fatalf("primary observed at %v, want %v", primary.ObservedAt, primaryAt)
+		}
+		if !primary.ResetsAt.Equal(t1.Add(time.Hour)) {
+			t.Fatalf("primary resets at %v, want %v", primary.ResetsAt, t1.Add(time.Hour))
+		}
+		if !secondary.ObservedAt.Equal(t3) {
+			t.Fatalf("secondary observed at %v, want %v", secondary.ObservedAt, t3)
+		}
+		if !current.Quota.ObservedAt.Equal(snapshotAt) {
+			t.Fatalf("snapshot observed at %v, want %v", current.Quota.ObservedAt, snapshotAt)
+		}
+	}
+	assertWindows(t1, t3)
+	receive(t4, http.Header{"X-Codex-Primary-Used-Percent": {"42"}})
+	assertWindows(t4, t4)
+
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Success: true})
+	assertWindows(t4, t4)
+}
+
 func TestStreamQuotaIgnoresReplacedCredential(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	a, err := m.Register(context.Background(), &Auth{ID: "replaced", Provider: "codex"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(context.Background()), a, nil)
+	observed := logging.WithFreshResponseHeadersHolder(context.Background())
+	ctx := m.observeStreamQuota(observed, observed, a, nil)
 	m.mu.Lock()
 	m.auths[a.ID].RegistrationEpoch++
 	m.mu.Unlock()
@@ -107,7 +199,7 @@ func TestStreamQuotaRequestEndObservationContract(t *testing.T) {
 			if mode == "Background" {
 				ctx = context.Background()
 			}
-			ctx = m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(ctx), a, nil)
+			ctx = m.observeStreamQuota(logging.WithFreshResponseHeadersHolder(ctx), ctx, a, nil)
 			if mode == "stale credential" {
 				m.mu.Lock()
 				m.auths[a.ID].RegistrationEpoch++

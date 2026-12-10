@@ -59,6 +59,20 @@ func (s *targetedTestAntigravityOAuthService) FetchProjectID(_ context.Context, 
 	return "ag-project-1", nil
 }
 
+func (s *targetedTestAntigravityOAuthService) FetchLoginIdentity(ctx context.Context, accessToken string) (string, string, error) {
+	email, errInfo := s.FetchUserInfo(ctx, accessToken)
+	subject := "10001"
+	if email == "b@x.test" {
+		subject = "10002"
+	}
+	return email, subject, errInfo
+}
+
+func (s *targetedTestAntigravityOAuthService) FetchLoginProject(ctx context.Context, accessToken string) (antigravity.LoginProject, error) {
+	id, errProject := s.FetchProjectID(ctx, accessToken)
+	return antigravity.LoginProject{ID: id}, errProject
+}
+
 type targetedTestKimiOAuthService struct {
 	domain       string
 	accessToken  string
@@ -308,7 +322,7 @@ func TestStartOAuthV8TargetedSessionRegistrationAcrossBuiltinProviders(t *testin
 		})
 	}
 
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, manager)
+	h := NewHandlerWithoutConfigFilePath(antigravityDirectAPI(&config.Config{AuthDir: authDir, Port: 8317}), manager)
 	router := gin.New()
 	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
 
@@ -383,7 +397,7 @@ func TestTargetedOAuthReloginAntigravityRejectsMismatchedAccountAndUpdatesMatchi
 	}
 	t.Cleanup(func() { newAntigravityOAuthService = origAgFactory })
 
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, manager)
+	h := NewHandlerWithoutConfigFilePath(antigravityDirectAPI(&config.Config{AuthDir: authDir, Port: 8317}), manager)
 	router := gin.New()
 	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
 	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
@@ -772,7 +786,7 @@ func TestTargetedOAuthReloginReviewEdgeCasesAndVerification(t *testing.T) {
 		t.Fatalf("register kimi-ai: %v", errRegKimiAI)
 	}
 
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, manager)
+	h := NewHandlerWithoutConfigFilePath(antigravityDirectAPI(&config.Config{AuthDir: authDir, Port: 8317}), manager)
 	router := gin.New()
 	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
 	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
@@ -980,7 +994,7 @@ func TestTargetedOAuthReloginReviewEdgeCasesAndVerification(t *testing.T) {
 	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService { return agSvc }
 	t.Cleanup(func() { newAntigravityOAuthService = origAG })
 
-	hVerify := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir, Port: 8317}, managerWithVerify)
+	hVerify := NewHandlerWithoutConfigFilePath(antigravityDirectAPI(&config.Config{AuthDir: authDir, Port: 8317}), managerWithVerify)
 	routerVerify := gin.New()
 	routerVerify.POST("/v8/management/oauth/auth-url", hVerify.StartOAuthV8)
 	routerVerify.GET("/v8/management/oauth/status", hVerify.GetAuthStatus)

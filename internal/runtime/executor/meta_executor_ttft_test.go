@@ -23,10 +23,13 @@ func (f metaTTFTRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 func TestMetaExecutorTTFT(t *testing.T) {
-	const metadata = ": keepalive\n\n" +
+	const headersDelay = 10 * time.Millisecond
+	const firstBodyDelay = 90 * time.Millisecond
+	const subscriptionUsageLead = 100 * time.Millisecond
+	const subscriptionUsage = ": keepalive\n\n" +
 		"event: response.subscription_usage\n" +
-		"data: {\"type\":\"response.subscription_usage\",\"model\":\"subscription-telemetry\",\"subscription\":{\"tier\":\"test\"}}\n\n" +
-		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ttft\",\"model\":\"muse-spark-1.3\"}}\n\n" +
+		"data: {\"type\":\"response.subscription_usage\",\"model\":\"subscription-telemetry\",\"subscription\":{\"tier\":\"test\"}}\n\n"
+	const metadata = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ttft\",\"model\":\"muse-spark-1.3\"}}\n\n" +
 		"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\",\"summary\":[]}}\n\n" +
 		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n"
 	const textDelta = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n"
@@ -93,7 +96,7 @@ func TestMetaExecutorTTFT(t *testing.T) {
 				started := time.Now()
 				transport := metaTTFTRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 					// All delays use synctest's virtual clock. Headers precede the first body byte.
-					time.Sleep(10 * time.Millisecond)
+					time.Sleep(headersDelay)
 					reader, writer := io.Pipe()
 					go func() {
 						defer func() {
@@ -105,15 +108,19 @@ func TestMetaExecutorTTFT(t *testing.T) {
 							_, errWrite := io.WriteString(writer, s)
 							return errWrite == nil
 						}
-						time.Sleep(90 * time.Millisecond)
+						time.Sleep(firstBodyDelay)
 						if tt.httpStatus != 0 {
 							write(`{"error":{"message":"rate limited"}}`)
 							return
 						}
+						if !write(subscriptionUsage) {
+							return
+						}
+						time.Sleep(subscriptionUsageLead)
 						if !write(metadata) {
 							return
 						}
-						time.Sleep(900 * time.Millisecond)
+						time.Sleep(900*time.Millisecond - subscriptionUsageLead)
 						if tt.readError != nil {
 							if errClose := writer.CloseWithError(tt.readError); errClose != nil {
 								t.Errorf("close upstream with error: %v", errClose)
@@ -139,7 +146,7 @@ func TestMetaExecutorTTFT(t *testing.T) {
 					}, nil
 				})
 				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
-				ctx = coreusage.WithRequestedModelAlias(ctx, alias)
+				ctx = coreusage.WithRequestedModelAlias(coreusage.WithStream(ctx, !tt.nonstream), alias)
 				executor := NewMetaExecutor(&config.Config{})
 				auth := &cliproxyauth.Auth{Provider: "meta", Attributes: map[string]string{
 					"api_key": "test-token", "base_url": "http://example.invalid/v1",
@@ -187,6 +194,13 @@ func TestMetaExecutorTTFT(t *testing.T) {
 			})
 
 			record := capture.await(t)
+			if tt.name == "text" {
+				wantFirstEvent := calibrationMilliseconds(headersDelay + firstBodyDelay)
+				timing := record.OutputTiming
+				if timing == nil || timing.FirstEventMs == nil || *timing.FirstEventMs != wantFirstEvent {
+					t.Errorf("filtered subscription usage should set first_event_ms to %v, got %s", wantFirstEvent, calibrationTimingSummary(timing))
+				}
+			}
 			wantTTFT := time.Second
 			wantLatency := 1100 * time.Millisecond
 			if tt.terminal || tt.readError != nil {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/managementv8"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
@@ -88,7 +89,8 @@ type Server struct {
 	wsAuthEnabled atomic.Bool
 
 	// management handler
-	mgmt *managementHandlers.Handler
+	mgmt   *managementHandlers.Handler
+	mgmtV8 *managementv8.Handler
 
 	// pluginHost owns dynamic plugin Management API route dispatch.
 	pluginHost *pluginhost.Host
@@ -109,8 +111,6 @@ type Server struct {
 	envManagementSecret bool
 
 	localPassword string
-	// supervisorPassword is the desktop supervisor's per-launch management password.
-	supervisorPassword string
 
 	keepAliveEnabled   bool
 	keepAliveTimeout   time.Duration
@@ -253,6 +253,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	applyClaudeToolSearchConfig(cfg)
 	// Initialize management handler
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
+	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
 	if optionState.localPassword != "" {
@@ -270,7 +271,6 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	if optionState.supervisorPassword != "" {
 		s.mgmt.SetSupervisorPassword(optionState.supervisorPassword)
 	}
-	s.supervisorPassword = optionState.supervisorPassword
 
 	// Home heartbeat gate: when home is enabled, block all endpoints with 503 until the
 	// subscribe-config heartbeat connection is healthy.
@@ -312,7 +312,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 
 // hasRuntimeManagementPassword reports a management password that lives outside config, so config reloads keep routes enabled.
 func (s *Server) hasRuntimeManagementPassword() bool {
-	return s.localPassword != "" || s.supervisorPassword != ""
+	return s.localPassword != "" || (s.mgmt != nil && s.mgmt.HasSupervisorPassword())
 }
 
 func (s *Server) getConfig() *config.Config {

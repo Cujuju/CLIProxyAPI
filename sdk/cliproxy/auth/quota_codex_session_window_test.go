@@ -1,20 +1,23 @@
 package auth
 
 import (
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
 )
 
 func codexSessionAuth(observedAt time.Time, used string, primaryReset, weeklyReset time.Time) *Auth {
-	return &Auth{ID: "codex", Provider: "codex", Quota: QuotaState{ObservedAt: observedAt, Signals: map[string]string{
-		"X-Codex-Primary-Used-Percent":     used,
-		"X-Codex-Primary-Window-Minutes":   "300",
-		"X-Codex-Primary-Reset-At":         strconv.FormatInt(primaryReset.Unix(), 10),
-		"X-Codex-Secondary-Used-Percent":   "0",
-		"X-Codex-Secondary-Window-Minutes": "10080",
-		"X-Codex-Secondary-Reset-At":       strconv.FormatInt(weeklyReset.Unix(), 10),
-	}}}
+	auth := &Auth{ID: "codex", Provider: "codex"}
+	auth.Quota.ObserveResponseHeadersForProvider(auth.Provider, http.Header{
+		"X-Codex-Primary-Used-Percent":     {used},
+		"X-Codex-Primary-Window-Minutes":   {"300"},
+		"X-Codex-Primary-Reset-At":         {strconv.FormatInt(primaryReset.Unix(), 10)},
+		"X-Codex-Secondary-Used-Percent":   {"0"},
+		"X-Codex-Secondary-Window-Minutes": {"10080"},
+		"X-Codex-Secondary-Reset-At":       {strconv.FormatInt(weeklyReset.Unix(), 10)},
+	}, observedAt)
+	return auth
 }
 
 func windowByKey(t *testing.T, auth *Auth, key string) QuotaWindow {

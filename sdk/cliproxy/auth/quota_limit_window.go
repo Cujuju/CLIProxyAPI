@@ -23,11 +23,16 @@ type QuotaWindow struct {
 	Duration time.Duration
 	// UsedPercent is 0-100; nil when unknown.
 	UsedPercent *float64
+	// ObservedAt is when this window's reading was taken; zero when unknown.
+	ObservedAt time.Time
 	// ResetsAt is when the window resets; zero when unknown.
 	ResetsAt time.Time
 	// Status is the upstream window status ("allowed", "allowed_warning",
 	// "rejected"); empty when unknown.
 	Status string
+	// DisabledReason is the provider's raw reason the window is unavailable, e.g.
+	// Claude's overage "org_level_disabled" or "org_spend_cap_reached"; empty when none.
+	DisabledReason string
 	// Scoped marks model-, feature- or spend-specific windows. Only unscoped
 	// windows describe the whole account and drive routing.
 	Scoped bool
@@ -69,6 +74,21 @@ const (
 	maxQuotaLookupWindows = maxQuotaSignalHeaders
 )
 
+// Claude unified window fields, as in Anthropic-Ratelimit-Unified-<token>-<field>. Fields can
+// contain "-", so a header is split by these known suffixes rather than at its last "-".
+const (
+	claudeFieldUtilization    = "Utilization"
+	claudeFieldReset          = "Reset"
+	claudeFieldStatus         = "Status"
+	claudeFieldLabel          = "Label"
+	claudeFieldDisabledReason = "Disabled-Reason"
+)
+
+// claudeWindowFields lists multi-segment fields first so the longest suffix wins.
+var claudeWindowFields = []string{
+	claudeFieldDisabledReason, claudeFieldUtilization, claudeFieldReset, claudeFieldStatus, claudeFieldLabel,
+}
+
 var codexWindowSignal = regexp.MustCompile(`^X-Codex-(?:(.+)-)?(Primary|Secondary)-(Used-Percent|Window-Minutes|Reset-At|Reset-After-Seconds)$`)
 
 // QuotaWindows returns the credential's known usage windows, sorted with
@@ -78,14 +98,22 @@ func QuotaWindows(auth *Auth, now time.Time) []QuotaWindow {
 		return nil
 	}
 	var windows []QuotaWindow
-	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	switch provider {
 	case "claude", "codex":
+		var response []QuotaWindow
+		if provider == "claude" {
+			response = claudeQuotaWindowsWithTimes(auth.Quota.Signals, auth.Quota.SignalObservedAt)
+		} else {
+			response = codexQuotaWindows(auth.Quota.Signals, auth.Quota.SignalObservedAt, time.Time{})
+		}
 		lookup := cloneQuotaWindows(auth.Quota.LookupWindows)
 		if len(lookup) == 0 {
 			lookup = signalWindows(auth.Provider, auth.Quota.LookupSignals, auth.Quota.LookedUpAt)
+			setQuotaWindowsObservedAt(lookup, auth.Quota.LookedUpAt)
 		}
 		windows = mergeQuotaWindows(
-			signalWindows(auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt), auth.Quota.ObservedAt,
+			response, auth.Quota.ObservedAt,
 			lookup, auth.Quota.LookedUpAt,
 		)
 	case "devin":
@@ -96,6 +124,12 @@ func QuotaWindows(auth *Auth, now time.Time) []QuotaWindow {
 	}
 	sortQuotaWindows(windows)
 	return windows
+}
+
+func setQuotaWindowsObservedAt(windows []QuotaWindow, at time.Time) {
+	for i := range windows {
+		windows[i].ObservedAt = at
+	}
 }
 
 func sortQuotaWindows(windows []QuotaWindow) {
@@ -187,12 +221,16 @@ func signalWindows(provider string, signals map[string]string, at time.Time) []Q
 	case "claude":
 		return claudeQuotaWindows(signals)
 	case "codex":
-		return codexQuotaWindows(signals, at)
+		return codexQuotaWindows(signals, nil, at)
 	}
 	return nil
 }
 
 func claudeQuotaWindows(signals map[string]string) []QuotaWindow {
+	return claudeQuotaWindowsWithTimes(signals, nil)
+}
+
+func claudeQuotaWindowsWithTimes(signals map[string]string, signalTimes map[string]time.Time) []QuotaWindow {
 	byToken := map[string]*QuotaWindow{}
 	order := []string{}
 	for key, value := range signals {
@@ -200,12 +238,10 @@ func claudeQuotaWindows(signals map[string]string) []QuotaWindow {
 		if !strings.HasPrefix(canonical, claudeUnifiedSignalPrefix) {
 			continue
 		}
-		rest := canonical[len(claudeUnifiedSignalPrefix):]
-		cut := strings.LastIndex(rest, "-")
-		if cut <= 0 {
+		token, field, ok := splitClaudeWindowSignal(canonical[len(claudeUnifiedSignalPrefix):])
+		if !ok {
 			continue
 		}
-		token, field := strings.ToLower(rest[:cut]), rest[cut+1:]
 		window := byToken[token]
 		if window == nil {
 			window = NewClaudeQuotaWindow(token)
@@ -213,21 +249,28 @@ func claudeQuotaWindows(signals map[string]string) []QuotaWindow {
 			order = append(order, token)
 		}
 		switch field {
-		case "Utilization":
+		case claudeFieldUtilization:
 			if fraction, ok := new(big.Rat).SetString(strings.TrimSpace(value)); ok {
 				// Keep the upstream decimal exact until the final float64 rounding.
 				percent, _ := fraction.Mul(fraction, big.NewRat(claudePercentPerFraction, 1)).Float64()
 				window.UsedPercent = &percent
+				window.ObservedAt = signalTimes[key]
 			}
-		case "Reset":
+		case claudeFieldReset:
 			if at, ok := parseQuotaTimestamp(value); ok {
 				window.ResetsAt = at
 			}
-		case "Status":
+		case claudeFieldStatus:
 			window.Status = strings.ToLower(strings.TrimSpace(value))
-		case "Label":
+			if window.UsedPercent == nil {
+				window.ObservedAt = signalTimes[key]
+			}
+		case claudeFieldLabel:
 			// Usage lookups name codename windows; upstream headers never send this field.
 			window.Label = strings.TrimSpace(value)
+		case claudeFieldDisabledReason:
+			// Raw passthrough: Anthropic's set of reasons is undocumented and open-ended.
+			window.DisabledReason = strings.TrimSpace(value)
 		}
 	}
 	out := make([]QuotaWindow, 0, len(order))
@@ -239,6 +282,17 @@ func claudeQuotaWindows(signals map[string]string) []QuotaWindow {
 		out = append(out, *window)
 	}
 	return out
+}
+
+// splitClaudeWindowSignal splits "<token>-<field>" for a known field. Account-level
+// headers ("Status", "Representative-Claim") and unknown fields report false.
+func splitClaudeWindowSignal(rest string) (token, field string, ok bool) {
+	for _, field := range claudeWindowFields {
+		if token, found := strings.CutSuffix(rest, "-"+field); found && token != "" {
+			return strings.ToLower(token), field, true
+		}
+	}
+	return "", "", false
 }
 
 // NewClaudeQuotaWindow returns the metadata for a Claude unified quota token.
@@ -269,11 +323,13 @@ func humanizeWindowToken(token string) string {
 	return strings.Join(words, " ")
 }
 
-func codexQuotaWindows(signals map[string]string, observedAt time.Time) []QuotaWindow {
+func codexQuotaWindows(signals map[string]string, signalTimes map[string]time.Time, defaultResetObservedAt time.Time) []QuotaWindow {
 	type codexWindow struct {
-		usedPercent *float64
-		resetsAt    time.Time
-		minutes     int
+		usedPercent     *float64
+		observedAt      time.Time
+		resetsAt        time.Time
+		resetObservedAt time.Time
+		minutes         int
 	}
 	byKey := map[string]*codexWindow{}
 	order := []string{}
@@ -294,10 +350,16 @@ func codexQuotaWindows(signals map[string]string, observedAt time.Time) []QuotaW
 			order = append(order, windowKey)
 		}
 		value = strings.TrimSpace(value)
+		receivedAt := signalTimes[key]
+		resetObservedAt := receivedAt
+		if resetObservedAt.IsZero() {
+			resetObservedAt = defaultResetObservedAt
+		}
 		switch field {
 		case "Used-Percent":
 			if percent, err := strconv.ParseFloat(value, 64); err == nil {
 				window.usedPercent = &percent
+				window.observedAt = receivedAt
 			}
 		case "Window-Minutes":
 			if minutes, err := strconv.Atoi(value); err == nil && minutes > 0 {
@@ -306,10 +368,12 @@ func codexQuotaWindows(signals map[string]string, observedAt time.Time) []QuotaW
 		case "Reset-At":
 			if at, ok := parseQuotaTimestamp(value); ok {
 				window.resetsAt = at
+				window.resetObservedAt = resetObservedAt
 			}
 		case "Reset-After-Seconds":
-			if seconds, err := strconv.ParseFloat(value, 64); err == nil && window.resetsAt.IsZero() && !observedAt.IsZero() {
-				window.resetsAt = observedAt.Add(time.Duration(seconds * float64(time.Second)))
+			if seconds, err := strconv.ParseFloat(value, 64); err == nil && window.resetsAt.IsZero() && !resetObservedAt.IsZero() {
+				window.resetsAt = resetObservedAt.Add(time.Duration(seconds * float64(time.Second)))
+				window.resetObservedAt = resetObservedAt
 			}
 		}
 	}
@@ -328,13 +392,15 @@ func codexQuotaWindows(signals map[string]string, observedAt time.Time) []QuotaW
 			continue
 		}
 		scope, _, _ := strings.Cut(key, ":")
-		out = append(out, NewCodexQuotaWindow(key, limitNames[scope], window.minutes, window.usedPercent, window.resetsAt, observedAt))
+		normalized := NewCodexQuotaWindow(key, limitNames[scope], window.minutes, window.usedPercent, window.resetsAt, window.resetObservedAt)
+		normalized.ObservedAt = window.observedAt
+		out = append(out, normalized)
 	}
 	return out
 }
 
 // NewCodexQuotaWindow normalizes a Codex slot key (optionally prefixed with scope:).
-func NewCodexQuotaWindow(key, limitName string, minutes int, usedPercent *float64, resetsAt, observedAt time.Time) QuotaWindow {
+func NewCodexQuotaWindow(key, limitName string, minutes int, usedPercent *float64, resetsAt, resetObservedAt time.Time) QuotaWindow {
 	scope, _, scoped := strings.Cut(key, ":")
 	window := QuotaWindow{
 		Key: key, Scoped: scoped, Duration: time.Duration(minutes) * time.Minute,
@@ -348,20 +414,20 @@ func NewCodexQuotaWindow(key, limitName string, minutes int, usedPercent *float6
 	} else {
 		window.Label = windowLabelForMinutes(minutes, humanizeWindowToken(key))
 	}
-	markCodexSessionWindow(&window, observedAt)
+	markCodexSessionWindow(&window, resetObservedAt)
 	return window
 }
 
 // markCodexSessionWindow marks Codex's account-wide 5-hour window as starting on use. Until a
 // request starts it, Codex reports it unused with a reset a full window after each observation;
 // that moving reset is cleared so an unstarted window reads like Claude's (no reset).
-func markCodexSessionWindow(window *QuotaWindow, observedAt time.Time) {
+func markCodexSessionWindow(window *QuotaWindow, resetObservedAt time.Time) {
 	if window.Scoped || window.Duration != fiveHourWindow {
 		return
 	}
 	window.Cadence = ResetCadenceOnUse
 	unused := window.UsedPercent != nil && *window.UsedPercent == 0
-	if unused && !observedAt.IsZero() && !window.ResetsAt.IsZero() && window.ResetsAt.Sub(observedAt) >= window.Duration-codexUnstartedTolerance {
+	if unused && !resetObservedAt.IsZero() && !window.ResetsAt.IsZero() && window.ResetsAt.Sub(resetObservedAt) >= window.Duration-codexUnstartedTolerance {
 		window.ResetsAt = time.Time{}
 	}
 }

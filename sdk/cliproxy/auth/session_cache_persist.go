@@ -68,7 +68,7 @@ func (c *SessionCache) Restore(records []SessionBindingRecord) int {
 			c.bindingSequence++
 			binding.sequence = c.bindingSequence
 		}
-		c.replaceAliasGroupsLocked(record.AuthID, record.ExpiresAt, aliases, binding)
+		c.replaceAliasGroupsLocked(record.AuthID, record.ExpiresAt, aliases, binding, false)
 		restored++
 	}
 	return restored

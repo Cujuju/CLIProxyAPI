@@ -35,8 +35,11 @@ type desktopUsageWindow struct {
 	Key         string     `json:"key"`
 	Label       string     `json:"label"`
 	UsedPercent *float64   `json:"used_percent"`
+	ObservedAt  *time.Time `json:"observed_at"`
 	ResetsAt    *time.Time `json:"resets_at"`
 	Status      *string    `json:"status"`
+	// DisabledReason is the provider's raw reason the window is unavailable; null when none.
+	DisabledReason *string `json:"disabled_reason"`
 	// DurationSeconds is the window length; null when the provider does not say.
 	DurationSeconds *int64 `json:"duration_seconds"`
 	// Scoped marks model-, feature- or spend-specific windows; only unscoped ones drive routing.
@@ -55,6 +58,17 @@ type UsageLookup interface {
 	Eligible(auth *coreauth.Auth) bool
 	Refresh(ctx context.Context, auth *coreauth.Auth) error
 	RefreshAll(ctx context.Context) map[string]error
+}
+
+// accessTokenOptionalLookup is implemented by lookups that can read usage
+// without the credential's access token, so an expired one is not renewed first.
+type accessTokenOptionalLookup interface {
+	NeedsAccessToken(auth *coreauth.Auth) bool
+}
+
+func usageLookupNeedsAccessToken(lookup UsageLookup, auth *coreauth.Auth) bool {
+	optional, ok := lookup.(accessTokenOptionalLookup)
+	return !ok || optional.NeedsAccessToken(auth)
 }
 
 type claudeUsageLookup struct {
@@ -223,7 +237,7 @@ func (h *Handler) RefreshUsageWindows(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "credential is not eligible for usage lookup"})
 			return
 		}
-		if accessTokenExpired(auth, now) {
+		if accessTokenExpired(auth, now) && usageLookupNeedsAccessToken(lookups[lookupIndex], auth) {
 			refreshed, errRenew := manager.ForceRefreshAuth(ctx, auth.ID)
 			if errRenew != nil {
 				failures[auth.ID] = errRenew.Error()
@@ -243,7 +257,9 @@ func (h *Handler) RefreshUsageWindows(c *gin.Context) {
 			if ctx.Err() != nil {
 				break
 			}
-			if firstEligibleUsageLookupIndex(lookups, auth) == noEligibleUsageLookup || !accessTokenExpired(auth, now) {
+			lookupIndex := firstEligibleUsageLookupIndex(lookups, auth)
+			if lookupIndex == noEligibleUsageLookup || !accessTokenExpired(auth, now) ||
+				!usageLookupNeedsAccessToken(lookups[lookupIndex], auth) {
 				continue
 			}
 			if _, errRenew := manager.ForceRefreshAuth(ctx, auth.ID); errRenew != nil {
@@ -269,6 +285,7 @@ func (h *Handler) ShutdownServer(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "shutdown is only allowed from localhost"})
 		return
 	}
+	h.clearPendingHandoff()
 	c.JSON(http.StatusAccepted, gin.H{"status": "shutting down"})
 	// Graceful HTTP shutdown waits for this response to finish.
 	requestServerShutdown()
@@ -353,6 +370,10 @@ func (h *Handler) usageWindowsPayloadForManager(now time.Time, manager *coreauth
 			credential["cooldown_until"] = until.UTC()
 		}
 		credential["observed_at"] = nil
+		if len(auth.RateLimitReading.Headers) > 0 {
+			credential["rate_limit_headers"] = auth.RateLimitReading.Headers
+			credential["rate_limit_headers_observed_at"] = auth.RateLimitReading.ObservedAt.UTC()
+		}
 		if observedAt := latestQuotaSnapshot(auth.Quota); !observedAt.IsZero() {
 			credential["observed_at"] = observedAt.UTC()
 		}
@@ -445,6 +466,10 @@ func desktopWindows(auth *coreauth.Auth, now time.Time) []desktopUsageWindow {
 			seconds := int64(window.Duration / time.Second)
 			item.DurationSeconds = &seconds
 		}
+		if !window.ObservedAt.IsZero() {
+			observedAt := window.ObservedAt.UTC()
+			item.ObservedAt = &observedAt
+		}
 		if !window.ResetsAt.IsZero() {
 			resetsAt := window.ResetsAt.UTC()
 			item.ResetsAt = &resetsAt
@@ -452,6 +477,10 @@ func desktopWindows(auth *coreauth.Auth, now time.Time) []desktopUsageWindow {
 		if window.Status != "" {
 			status := window.Status
 			item.Status = &status
+		}
+		if window.DisabledReason != "" {
+			reason := window.DisabledReason
+			item.DisabledReason = &reason
 		}
 		if window.Cadence != coreauth.ResetCadenceUnknown {
 			cadence := string(window.Cadence)
