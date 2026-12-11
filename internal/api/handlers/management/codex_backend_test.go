@@ -1,6 +1,8 @@
 package management
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -112,5 +115,44 @@ func TestCodexBackend_NoCodexAccount(t *testing.T) {
 	h := newCodexBackendHandler(t, "http://127.0.0.1:1")
 	if rec := serveCodexBackend(h, "/backend-api/codex/models", http.Header{}); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+}
+
+// A model chatgpt.com lists for the pool account is registered before Codex receives the list,
+// and Codex receives the upstream bytes unchanged, compression included.
+func TestCodexBackend_RegistersTheListBeforeCodexSeesIt(t *testing.T) {
+	const body = `{"models":[{"slug":"gpt-9-never-seen","supported_reasoning_levels":[{"effort":"high"}]}]}`
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, _ = writer.Write([]byte(body))
+	_ = writer.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(compressed.Bytes())
+	}))
+	defer upstream.Close()
+	h := newCodexBackendHandler(t, upstream.URL, codexPoolAuth("codex-models", "pool-token", "acct-1"))
+	t.Cleanup(func() { registry.ForgetCodexAccountModels("codex-models") })
+	var published []string
+	registry.SetCodexAccountModelsHooks(func(authID string, fromClient bool) {
+		if fromClient {
+			published = append(published, authID)
+		}
+	}, nil)
+	t.Cleanup(func() { registry.SetCodexAccountModelsHooks(nil, nil) })
+
+	rec := serveCodexBackend(h, "/backend-api/codex/models?client_version=9.9.9", http.Header{"Accept-Encoding": {"gzip"}})
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), compressed.Bytes()) || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("response = %d %q (%s), want the upstream gzip bytes", rec.Code, rec.Header().Get("Content-Encoding"), rec.Body.Bytes())
+	}
+	list, ok := registry.CodexAccountModels("codex-models")
+	if !ok || len(list.Models) != 1 || list.Models[0].ID != "gpt-9-never-seen" || list.AccountID != "acct-1" || list.ClientVersion != "9.9.9" {
+		t.Fatalf("registered list = %+v, want the listed model for the pool account at Codex's version", list)
+	}
+	if len(published) != 1 || published[0] != "codex-models" {
+		t.Fatalf("change hook calls = %v, want one for the pool account", published)
+	}
+	if got := registry.CodexClientVersion("fallback"); got != "9.9.9" {
+		t.Fatalf("client version = %q, want the one Codex sent", got)
 	}
 }
