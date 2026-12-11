@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -790,6 +791,8 @@ type antigravityModelCapabilityHints struct {
 	modelEnums                                   map[string]string
 	thinkingGroups                               map[string]map[string]int
 	thinkingWebSearch                            map[string]bool
+	thinkingGroupWebSearch                       map[string]bool
+	explicitThinkingWebSearch                    map[string]bool
 	deprecatedModelReroutes                      map[string]string
 	deprecatedModelEnums                         map[string]string
 	adaptiveThinkingModelIDs                     map[string]struct{}
@@ -837,19 +840,21 @@ func stripAntigravityAICodeMetadata(hints *antigravityModelCapabilityHints) {
 
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
-		catalogModels:               (sdkauth.AntigravityModelCapabilityHints{CatalogModels: h.catalogModels}).Clone().CatalogModels,
-		unavailableModelIDs:         maps.Clone(h.unavailableModelIDs),
-		aicodeCatalogEndpoint:       h.aicodeCatalogEndpoint,
-		WebSearchModelIDs:           maps.Clone(h.WebSearchModelIDs),
-		ModelIDs:                    maps.Clone(h.ModelIDs),
-		ModelQuotas:                 maps.Clone(h.ModelQuotas),
-		weeklyModelQuotas:           maps.Clone(h.weeklyModelQuotas),
-		quotaBuckets:                slices.Clone(h.quotaBuckets),
-		deprecatedModelReroutes:     maps.Clone(h.deprecatedModelReroutes),
-		deprecatedModelEnums:        maps.Clone(h.deprecatedModelEnums),
-		adaptiveThinkingModelIDs:    maps.Clone(h.adaptiveThinkingModelIDs),
-		thoughtCirculationModelIDs:  maps.Clone(h.thoughtCirculationModelIDs),
-		deferredToolLoadingModelIDs: maps.Clone(h.deferredToolLoadingModelIDs),
+		catalogModels:                                (sdkauth.AntigravityModelCapabilityHints{CatalogModels: h.catalogModels}).Clone().CatalogModels,
+		unavailableModelIDs:                          maps.Clone(h.unavailableModelIDs),
+		aicodeCatalogEndpoint:                        h.aicodeCatalogEndpoint,
+		WebSearchModelIDs:                            maps.Clone(h.WebSearchModelIDs),
+		ModelIDs:                                     maps.Clone(h.ModelIDs),
+		ModelQuotas:                                  maps.Clone(h.ModelQuotas),
+		weeklyModelQuotas:                            maps.Clone(h.weeklyModelQuotas),
+		quotaBuckets:                                 slices.Clone(h.quotaBuckets),
+		thinkingGroupWebSearch:                       maps.Clone(h.thinkingGroupWebSearch),
+		explicitThinkingWebSearch:                    maps.Clone(h.explicitThinkingWebSearch),
+		deprecatedModelReroutes:                      maps.Clone(h.deprecatedModelReroutes),
+		deprecatedModelEnums:                         maps.Clone(h.deprecatedModelEnums),
+		adaptiveThinkingModelIDs:                     maps.Clone(h.adaptiveThinkingModelIDs),
+		thoughtCirculationModelIDs:                   maps.Clone(h.thoughtCirculationModelIDs),
+		deferredToolLoadingModelIDs:                  maps.Clone(h.deferredToolLoadingModelIDs),
 		midConversationDeveloperInstructionsModelIDs: maps.Clone(h.midConversationDeveloperInstructionsModelIDs),
 		modelThinkingLevels:                          maps.Clone(h.modelThinkingLevels),
 		tieredModelIDs:                               h.tieredModelIDs.Clone(),
@@ -1261,7 +1266,8 @@ func (s *Service) persistAntigravityCapabilityHints(ctx context.Context, auth *c
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:                                     hints.ModelIDs,
-		WebSearchModelIDs:                            hints.WebSearchModelIDs,
+		WebSearchModelIDs:                            persistedAntigravityWebSearchModelIDs(hints),
+		ThinkingWebSearch:                            persistedAntigravityThinkingWebSearch(hints),
 		DeprecatedModelReroutes:                      hints.deprecatedModelReroutes,
 		DeprecatedModelEnums:                         hints.deprecatedModelEnums,
 		AdaptiveThinkingModelIDs:                     hints.adaptiveThinkingModelIDs,
@@ -1292,6 +1298,8 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	return antigravityModelCapabilityHints{
 		ModelIDs:                                     hints.ModelIDs,
 		WebSearchModelIDs:                            hints.WebSearchModelIDs,
+		thinkingGroupWebSearch:                       maps.Clone(hints.ThinkingWebSearch),
+		explicitThinkingWebSearch:                    persistedDisabledThinkingWebSearch(hints.ThinkingWebSearch),
 		deprecatedModelReroutes:                      hints.DeprecatedModelReroutes,
 		deprecatedModelEnums:                         hints.DeprecatedModelEnums,
 		adaptiveThinkingModelIDs:                     hints.AdaptiveThinkingModelIDs,
@@ -1777,6 +1785,8 @@ func (s *Service) finishAntigravityModelProbe(ctx context.Context, attempt antig
 			current.snapshotRouteFingerprint = attempt.snapshotRouteFingerprint
 			current.snapshotPublished = false
 			current.checkSeededEnums = false
+			hints.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(hints.thinkingGroups)
+			hints.explicitThinkingWebSearch = normalizeAntigravityExplicitThinkingWebSearch(hints.thinkingWebSearch)
 			hints.modelEnums = nil
 			hints.thinkingGroups = nil
 			hints.thinkingWebSearch = nil
@@ -3018,7 +3028,8 @@ func parseAntigravityModelCapabilityHints(body []byte) (antigravityModelCapabili
 }
 
 func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
-	if len(models) == 0 || (len(hints.WebSearchModelIDs) == 0 && len(hints.modelThinkingLevels) == 0) {
+	explicitWS := resolvedAntigravityExplicitThinkingWebSearch(hints)
+	if len(models) == 0 || (len(hints.WebSearchModelIDs) == 0 && len(hints.modelThinkingLevels) == 0 && len(explicitWS) == 0) {
 		return models
 	}
 
@@ -3029,6 +3040,21 @@ func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigra
 		modelID := normalizeAntigravityFetchedModelID(model.ID)
 		if _, ok := hints.WebSearchModelIDs[modelID]; ok {
 			model.SupportsWebSearch = true
+		}
+		explicit, hasExplicit := explicitWS[modelID]
+		if !hasExplicit && model.SourceModelID != "" {
+			explicit, hasExplicit = explicitWS[normalizeAntigravityFetchedModelID(model.SourceModelID)]
+		}
+		if hasExplicit {
+			ws := explicit
+			model.SupportsWebSearch = ws
+			if model.NativeCapabilities != nil {
+				caps := *model.NativeCapabilities
+				caps.WebSearch = &ws
+				model.NativeCapabilities = &caps
+			} else {
+				model.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &ws}
+			}
 		}
 		if level := strings.TrimSpace(hints.modelThinkingLevels[modelID]); level != "" {
 			if model.Thinking == nil {
@@ -3131,6 +3157,7 @@ func addAntigravityCatalogModelInfos(models []*ModelInfo, hints antigravityModel
 			known[normalizeAntigravityFetchedModelID(model.ID)] = struct{}{}
 		}
 	}
+	groupWebSearch := resolvedAntigravityThinkingGroupWebSearch(hints)
 	for _, id := range slices.Sorted(maps.Keys(hints.catalogModels)) {
 		if _, ok := known[id]; ok {
 			continue
@@ -3158,9 +3185,209 @@ func addAntigravityCatalogModelInfos(models []*ModelInfo, hints antigravityModel
 		if len(desc.ThinkingLevels) != 0 {
 			model.Thinking = &registry.ThinkingSupport{Levels: slices.Clone(desc.ThinkingLevels)}
 		}
+		if inherited, listed := groupWebSearch[id]; listed {
+			if inherited {
+				webSearch := true
+				model.SupportsWebSearch = true
+				model.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &webSearch}
+			}
+		} else if registry.AntigravityStaticCatalogVariantSupportsWebSearch(id) {
+			webSearch := true
+			model.SupportsWebSearch = true
+			model.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &webSearch}
+		}
 		models = append(models, model)
 	}
 	return models
+}
+
+func resolvedAntigravityThinkingGroupWebSearch(hints antigravityModelCapabilityHints) map[string]bool {
+	if len(hints.thinkingGroupWebSearch) > 0 {
+		return hints.thinkingGroupWebSearch
+	}
+	if len(hints.thinkingGroups) > 0 {
+		return extractAntigravityThinkingGroupWebSearch(hints.thinkingGroups)
+	}
+	return nil
+}
+
+func resolvedAntigravityExplicitThinkingWebSearch(hints antigravityModelCapabilityHints) map[string]bool {
+	if len(hints.explicitThinkingWebSearch) > 0 {
+		return hints.explicitThinkingWebSearch
+	}
+	if len(hints.thinkingWebSearch) > 0 {
+		return normalizeAntigravityExplicitThinkingWebSearch(hints.thinkingWebSearch)
+	}
+	return nil
+}
+
+func normalizeAntigravityExplicitThinkingWebSearch(explicitWebSearch map[string]bool) map[string]bool {
+	if len(explicitWebSearch) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for rawID, enabled := range explicitWebSearch {
+		if id := normalizeAntigravityFetchedModelID(rawID); id != "" {
+			if out == nil {
+				out = make(map[string]bool, len(explicitWebSearch))
+			}
+			out[id] = enabled
+		}
+	}
+	return out
+}
+
+func extractAntigravityThinkingGroupWebSearch(groups map[string]map[string]int) map[string]bool {
+	if len(groups) == 0 {
+		return nil
+	}
+	normalizedGroups := make(map[string]map[string]int, len(groups))
+	candidateIDs := make(map[string]struct{})
+	for group, levels := range groups {
+		normGroup := normalizeAntigravityFetchedModelID(group)
+		if normGroup == "" || len(levels) == 0 {
+			continue
+		}
+		normLevels := make(map[string]int, len(levels))
+		for level, limit := range levels {
+			if !antigravitycatalog.ValidThinkingSuffix(level) || limit < 0 {
+				continue
+			}
+			normLevel := strings.ToLower(strings.TrimSpace(level))
+			normLevels[normLevel] = limit
+			if id := normalizeAntigravityFetchedModelID(normGroup + "-" + normLevel); id != "" {
+				candidateIDs[id] = struct{}{}
+			}
+		}
+		if len(normLevels) > 0 {
+			normalizedGroups[normGroup] = normLevels
+		}
+	}
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(candidateIDs))
+	for id := range candidateIDs {
+		owner := ""
+		for end := len(id); end > 0; {
+			end = strings.LastIndexByte(id[:end], '-')
+			if end <= 0 {
+				break
+			}
+			group := id[:end]
+			suffix := id[end+1:]
+			if !antigravitycatalog.ValidThinkingSuffix(suffix) {
+				continue
+			}
+			if levels, ok := normalizedGroups[group]; ok {
+				if _, listed := levels[suffix]; listed {
+					owner = group
+					break
+				}
+			}
+		}
+		if owner == "" {
+			continue
+		}
+		levels := normalizedGroups[owner]
+		memberLevels := make([]string, 0, len(levels))
+		for level := range levels {
+			memberLevels = append(memberLevels, level)
+		}
+		out[id] = registry.AntigravityStaticThinkingVariantSupportsWebSearch(owner, id, memberLevels...)
+	}
+	return out
+}
+
+func persistedAntigravityWebSearchModelIDs(hints antigravityModelCapabilityHints) map[string]struct{} {
+	groupWebSearch := resolvedAntigravityThinkingGroupWebSearch(hints)
+	explicitWS := resolvedAntigravityExplicitThinkingWebSearch(hints)
+	if len(groupWebSearch) == 0 && len(explicitWS) == 0 {
+		return hints.WebSearchModelIDs
+	}
+	var out map[string]struct{}
+	ensureOut := func() {
+		if out == nil {
+			out = make(map[string]struct{}, len(hints.WebSearchModelIDs)+len(groupWebSearch))
+		}
+	}
+	for id := range hints.WebSearchModelIDs {
+		ensureOut()
+		out[id] = struct{}{}
+	}
+	for id, inherited := range groupWebSearch {
+		if !inherited {
+			continue
+		}
+		if len(hints.ModelIDs) > 0 {
+			if _, ok := hints.ModelIDs[id]; !ok {
+				continue
+			}
+		}
+		ensureOut()
+		out[id] = struct{}{}
+	}
+	for id, enabled := range explicitWS {
+		if enabled {
+			if len(hints.ModelIDs) > 0 {
+				if _, ok := hints.ModelIDs[id]; !ok {
+					continue
+				}
+			}
+			ensureOut()
+			out[id] = struct{}{}
+		} else if out != nil {
+			delete(out, id)
+		}
+	}
+	return out
+}
+
+func persistedAntigravityThinkingWebSearch(hints antigravityModelCapabilityHints) map[string]bool {
+	groupWebSearch := resolvedAntigravityThinkingGroupWebSearch(hints)
+	explicitWS := resolvedAntigravityExplicitThinkingWebSearch(hints)
+	if len(groupWebSearch) == 0 && len(explicitWS) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	set := func(id string, enabled bool) {
+		if len(hints.ModelIDs) > 0 {
+			if _, ok := hints.ModelIDs[id]; !ok {
+				return
+			}
+		}
+		if out == nil {
+			out = make(map[string]bool, len(groupWebSearch)+len(explicitWS))
+		}
+		out[id] = enabled
+	}
+	for id, inherited := range groupWebSearch {
+		if !inherited {
+			if _, advertised := hints.WebSearchModelIDs[id]; advertised {
+				set(id, true)
+				continue
+			}
+		}
+		set(id, inherited)
+	}
+	for id, enabled := range explicitWS {
+		set(id, enabled)
+	}
+	return out
+}
+
+func persistedDisabledThinkingWebSearch(persisted map[string]bool) map[string]bool {
+	var out map[string]bool
+	for id, enabled := range persisted {
+		if enabled {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[id] = false
+	}
+	return out
 }
 
 func synthesizeAntigravityDeprecatedModelInfos(models, staticModels []*ModelInfo, hints antigravityModelCapabilityHints, excluded ...string) []*ModelInfo {
