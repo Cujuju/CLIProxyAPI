@@ -501,9 +501,9 @@ func TestDesktopPlanReportsAntigravityPaidTier(t *testing.T) {
 			}
 		})
 	}
-	// A credits lookup's paid tier wins over the stored one, so a login made before tiers were stored reports it.
-	auth := &coreauth.Auth{ID: "antigravity-plan-hint-test.json", Provider: "antigravity", Metadata: map[string]any{"project_id": "p", "paid_tier": "g1-pro-tier"}}
-	coreauth.SetAntigravityCreditsHintForAuth(auth, coreauth.AntigravityCreditsHint{Known: true, PaidTierID: "g1-ultra-tier", UpdatedAt: time.Now()})
+	// The sign-in tier wins over a credits hint, which can be stale or a local override.
+	auth := &coreauth.Auth{ID: "antigravity-plan-hint-test.json", Provider: "antigravity", Metadata: map[string]any{"project_id": "p", "paid_tier": "g1-ultra-tier"}}
+	coreauth.SetAntigravityCreditsHintForAuth(auth, coreauth.AntigravityCreditsHint{Known: true, PaidTierID: "g1-pro-tier", UpdatedAt: time.Now()})
 	if plan := desktopPlan(auth); plan == nil || plan["tier"] != "g1-ultra-tier" || plan["label"] != "AI Ultra" {
 		t.Fatalf("hinted plan = %+v", plan)
 	}

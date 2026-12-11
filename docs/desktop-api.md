@@ -183,14 +183,12 @@ The legacy setting name is retained for existing configurations.
 - `weight`: the `weighted-round-robin` weight (default 1; 0 excludes the credential).
 - `plan`: the subscription. Claude: from the OAuth profile, looked up every 6
   hours. Codex: the login token's `plan_type` (`{"tier": "plus", "type": "plus", "label": "Plus"}`).
-  Antigravity: the Google AI paid tier from `loadCodeAssist`, stored at login
-  and, with `antigravity.direct-api` on, updated from the credits lookup every
-  10 minutes while the account serves requests (`{"tier": "g1-pro-tier", "type":
+  Antigravity: the Google AI paid tier `loadCodeAssist` reported when the
+  account signed in through the proxy (`{"tier": "g1-pro-tier", "type":
   "g1-pro-tier", "label": "AI Pro"}`; `g1-ultra-tier` is AI Ultra, `free-tier`
-  Free). Quota-only mode never calls Cloud Code, so a login made before the
-  proxy stored tiers reports none until it signs in again. A lapsed plan keeps
-  its stored tier until then too: the credits lookup reports no tier for free
-  accounts, which it can't tell apart from an unknown one.
+  Free). Proxy sign-in needs `antigravity.direct-api` on. A login stored
+  without a tier reports none, and a plan that changes keeps its old tier,
+  until the account signs in again.
   `null` before the first lookup and for other providers. `multiplier`: 5-hour
   usage relative to Claude Pro, from the tier (`..._5x` = 5; Pro = 1); `null`
   when unpublished (Team, Enterprise, every Codex plan).

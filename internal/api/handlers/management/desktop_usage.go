@@ -447,15 +447,10 @@ var antigravityPlanLabels = map[string]string{
 	antigravityFreeTier: "Free",
 }
 
-// antigravityPlanTier is the paid tier from the latest credits lookup (direct
-// API mode), else the one stored at discovery, the free tier when discovery
-// found none, or "" when no discovery has run.
+// antigravityPlanTier is the paid tier verified at sign-in, the free tier when
+// sign-in found none, or "" when no sign-in stored one. The credits hint is
+// not used: it can predate the latest sign-in or carry a local tier override.
 func antigravityPlanTier(auth *coreauth.Auth) string {
-	if hint, ok := coreauth.GetAntigravityCreditsHintForAuth(auth); ok && hint.Known {
-		if paid := strings.TrimSpace(hint.PaidTierID); paid != "" && !strings.EqualFold(paid, antigravityFreeTier) {
-			return paid
-		}
-	}
 	metadata := auth.Metadata
 	if paid, _ := metadata["paid_tier"].(string); strings.TrimSpace(paid) != "" {
 		return strings.TrimSpace(paid)
