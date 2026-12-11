@@ -1,6 +1,8 @@
 package management
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -30,6 +33,7 @@ var (
 
 // CodexModels forwards Codex's model-list call (GET /backend-api/codex/models) to chatgpt.com
 // as the pool's routed Codex account. Codex's other account calls go to chatgpt.com directly.
+// The list is registered for routing before Codex receives it, so every model Codex shows routes.
 // The caller authenticates first (client key or Codex's own login).
 func (h *Handler) CodexModels(c *gin.Context) {
 	if h == nil || h.authManager == nil {
@@ -48,6 +52,7 @@ func (h *Handler) CodexModels(c *gin.Context) {
 	}
 	origin, _ := url.Parse(chatGPTBackendOrigin)
 	accountID := codexAccountID(auth)
+	requestedAt := time.Now()
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(origin)
@@ -78,11 +83,61 @@ func (h *Handler) CodexModels(c *gin.Context) {
 				resp.StatusCode = http.StatusBadGateway
 				resp.Status = http.StatusText(http.StatusBadGateway)
 			}
+			if resp.StatusCode == http.StatusOK {
+				return publishCodexAccountModels(auth.ID, accountID, requestedAt, resp)
+			}
 			return nil
 		},
 		ErrorHandler: codexBackendError,
 	}
 	proxy.ServeHTTP(c.Writer, c.Request)
+}
+
+// publishCodexAccountModels registers the model list in resp for authID, then hands Codex the same bytes.
+// A list that cannot be parsed still reaches Codex unchanged.
+func publishCodexAccountModels(authID, accountID string, requestedAt time.Time, resp *http.Response) error {
+	original := resp.Body
+	raw, errRead := io.ReadAll(io.LimitReader(original, registry.MaxCodexAccountModelsBytes+1))
+	if errRead != nil {
+		_ = original.Close()
+		return errRead
+	}
+	if len(raw) > registry.MaxCodexAccountModelsBytes {
+		log.Warn("codex backend: model list exceeds the size limit; not registered")
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), original), original}
+		return nil
+	}
+	_ = original.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	decoded, errDecode := helps.DecodeResponseBody(io.NopCloser(bytes.NewReader(raw)), resp.Header)
+	if errDecode != nil {
+		log.WithError(errDecode).Warn("codex backend: model list not decodable; not registered")
+		return nil
+	}
+	defer func() { _ = decoded.Close() }()
+	body, errBody := io.ReadAll(io.LimitReader(decoded, registry.MaxCodexAccountModelsBytes))
+	if errBody != nil {
+		log.WithError(errBody).Warn("codex backend: model list not decodable; not registered")
+		return nil
+	}
+	models, errParse := registry.ParseCodexAccountModels(body)
+	if errParse != nil {
+		log.WithError(errParse).Warn("codex backend: model list not parsed; not registered")
+		return nil
+	}
+	clientVersion := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		clientVersion = resp.Request.URL.Query().Get("client_version")
+	}
+	registry.NoteCodexClientVersion(clientVersion)
+	list := registry.CodexAccountModelList{Models: models, AccountID: accountID, ClientVersion: clientVersion, FetchedAt: requestedAt}
+	if !registry.PublishCodexAccountModels(authID, list, true) {
+		log.Debugf("codex backend: a newer model list is registered than client %q's; kept it", clientVersion)
+	}
+	return nil
 }
 
 // codexBackendError answers a failed forward. A client that hung up gets the client-closed status, not a gateway error.

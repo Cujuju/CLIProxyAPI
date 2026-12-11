@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexcatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -182,6 +183,11 @@ func (s *Service) Run(ctx context.Context) error {
 		s.hooks.OnBeforeStart(s.currentConfig())
 	}
 
+	var codexModels *codexcatalog.Tracker
+	if !homeEnabled {
+		codexModels = s.newCodexModelTracker()
+	}
+
 	s.serverErr = make(chan error, 1)
 	go func() {
 		if errStart := s.server.Start(); errStart != nil {
@@ -244,6 +250,7 @@ func (s *Service) Run(ctx context.Context) error {
 		go s.runAntigravityModelRefresh(ctx)
 		go s.runClaudeUsagePolling(ctx)
 		go s.runCodexUsagePolling(ctx)
+		go s.runCodexModelRefresh(ctx, codexModels)
 		go s.runSessionAffinitySaving(ctx)
 	}
 
