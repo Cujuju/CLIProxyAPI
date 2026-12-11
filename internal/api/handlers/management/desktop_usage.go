@@ -429,7 +429,43 @@ func desktopPlan(auth *coreauth.Auth) gin.H {
 			return gin.H{"tier": planType, "type": planType, "label": claudeusage.TypeLabel(planType), "multiplier": nil}
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		if tier := antigravityPlanTier(auth); tier != "" {
+			return gin.H{"tier": tier, "type": tier, "label": antigravityPlanLabel(tier), "multiplier": nil}
+		}
+	}
 	return nil
+}
+
+// antigravityFreeTier is the loadCodeAssist tier ID of an account without a Google AI plan.
+const antigravityFreeTier = "free-tier"
+
+// antigravityPlanLabels names the Google AI plans behind Antigravity's paid tier IDs.
+var antigravityPlanLabels = map[string]string{
+	"g1-pro-tier":       "AI Pro",
+	"g1-ultra-tier":     "AI Ultra",
+	antigravityFreeTier: "Free",
+}
+
+// antigravityPlanTier is the paid tier verified at sign-in, the free tier when
+// sign-in found none, or "" when no sign-in stored one. The credits hint is
+// not used: it can predate the latest sign-in or carry a local tier override.
+func antigravityPlanTier(auth *coreauth.Auth) string {
+	metadata := auth.Metadata
+	if paid, _ := metadata["paid_tier"].(string); strings.TrimSpace(paid) != "" {
+		return strings.TrimSpace(paid)
+	}
+	if current, _ := metadata["current_tier"].(string); strings.EqualFold(strings.TrimSpace(current), antigravityFreeTier) {
+		return antigravityFreeTier
+	}
+	return ""
+}
+
+func antigravityPlanLabel(tier string) string {
+	if label, ok := antigravityPlanLabels[strings.ToLower(tier)]; ok {
+		return label
+	}
+	return tier
 }
 
 // desktopResetCredits is a Codex or Claude account's rate-limit reset credits; nil when never reported.
