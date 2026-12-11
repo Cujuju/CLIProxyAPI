@@ -31,6 +31,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // DevinExecutor executes requests against the Codeium/Devin Connect-RPC backend.
@@ -796,10 +797,22 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 
 	// Keep tools and block-oriented content queued for late or split thought signatures.
 	// OpenAI text can stream independently, but must not overtake queued tools.
+	// Block-oriented formats (such as Claude /v1/messages) release queued actions and stream
+	// subsequent content immediately once the active thought step's signature is complete.
 	streamContentEarly := responseFormat == sdktranslator.FormatOpenAI || responseFormat == sdktranslator.FormatOpenAIResponse
 	var pendingActions []func() bool
 	var deferredThoughtStops []int
 	responseThoughtSignatures := make(map[int]string)
+	var currentThoughtSig bytes.Buffer
+	thoughtHasSignature := false
+	thoughtSignatureType := ""
+	thoughtSignatureComplete := false
+	resetThoughtSignatureState := func() {
+		currentThoughtSig.Reset()
+		thoughtHasSignature = false
+		thoughtSignatureType = ""
+		thoughtSignatureComplete = false
+	}
 
 	flushPendingActions := func() bool {
 		if thoughtStarted {
@@ -808,6 +821,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				return false
 			}
 			thoughtStarted = false
+			resetThoughtSignatureState()
 			stepIndex++
 		}
 		for _, action := range pendingActions {
@@ -849,6 +863,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				}
 			}
 			thoughtStarted = false
+			resetThoughtSignatureState()
 			stepIndex++
 		}
 		if toolCallCount > 0 {
@@ -872,11 +887,16 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	emitToolCall := func(tc helps.DevinToolCallDelta, diagKey int, receivedAt time.Time) bool {
 		tc.ID = helps.EncodeDevinToolCallID(tc.ID)
 		if thoughtStarted {
-			stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stepIndex)
+			stopIdx := thoughtStepIndex
+			if stopIdx < 0 {
+				stopIdx = stepIndex
+			}
+			stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stopIdx)
 			if !emitInteractionsEventAt(stopEvent, receivedAt) {
 				return false
 			}
 			thoughtStarted = false
+			resetThoughtSignatureState()
 			stepIndex++
 		}
 		if contentStarted {
@@ -1276,6 +1296,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						return
 					}
 					thoughtStarted = true
+					resetThoughtSignatureState()
 				}
 				deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"","content":{"type":"text","text":""}}}`))
 				_ = deltaDoc.Set("index", thoughtStepIndex)
@@ -1307,6 +1328,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 					return
 				}
 				thoughtStarted = true
+				resetThoughtSignatureState()
 			}
 			targetIdx := thoughtStepIndex
 			if targetIdx < 0 {
@@ -1329,12 +1351,30 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			if !emitInteractionsEvent(sigDoc.Bytes()) {
 				return
 			}
+			if thoughtStarted && len(frameRes.DeltaSignature) > 0 {
+				currentThoughtSig.Write(frameRes.DeltaSignature)
+				thoughtHasSignature = true
+			}
+		}
+
+		if thoughtStarted {
+			if frameRes.DeltaSignatureType != "" {
+				thoughtSignatureType = frameRes.DeltaSignatureType
+			}
+			if thoughtHasSignature && isCompleteDevinThoughtSignature(currentThoughtSig.String(), thoughtSignatureType) {
+				thoughtSignatureComplete = true
+			}
+			if !streamContentEarly && thoughtSignatureComplete && len(pendingActions) > 0 {
+				if !flushPendingActions() {
+					return
+				}
+			}
 		}
 
 		// Emit tool call deltas
 		for _, tc := range frameRes.ToolCallDeltas {
 			diagKey := patchDiagnostics.ObserveDelta(tc)
-			if thoughtStarted {
+			if thoughtStarted && (streamContentEarly || !thoughtSignatureComplete || len(pendingActions) > 0) {
 				capturedTC := tc
 				capturedKey := diagKey
 				receivedAt := frameReceivedAt
@@ -1353,7 +1393,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			accumulatedContent.WriteString(frameRes.ContentText)
 			chunk := contentBuf.Feed([]byte(frameRes.ContentText))
 			if chunk != "" {
-				if thoughtStarted && (!streamContentEarly || len(pendingActions) > 0) {
+				if thoughtStarted && ((!streamContentEarly && !thoughtSignatureComplete) || len(pendingActions) > 0) {
 					receivedAt := frameReceivedAt
 					pendingActions = append(pendingActions, func() bool {
 						return emitContentChunk(chunk, receivedAt)
@@ -2813,6 +2853,78 @@ func supplementImagesFromOriginal(original []byte, prompts []helps.DevinPrompt) 
 			}
 		}
 	}
+}
+
+func isCompleteDevinThoughtSignature(raw, sigType string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	switch strings.TrimSpace(sigType) {
+	case "anthropic":
+		return isCompleteClaudeThoughtSignature(s)
+	case "openai":
+		return internalsignature.IsDevinOpenAIReasoningSignature(s)
+	case "gemini":
+		return internalsignature.DetectSignatureProvider(s) == internalsignature.SignatureProviderGemini
+	case "sealed":
+		return isCompleteDevinSealedSignature(s)
+	default:
+		return isCompleteClaudeThoughtSignature(s) ||
+			internalsignature.IsDevinOpenAIReasoningSignature(s) ||
+			isCompleteDevinSealedSignature(s)
+	}
+}
+
+func isCompleteDevinSealedSignature(raw string) bool {
+	const prefix = "sealed.v1."
+	return strings.HasPrefix(raw, prefix) && len(raw) > len(prefix)
+}
+
+func isCompleteClaudeThoughtSignature(raw string) bool {
+	if !internalsignature.IsValidClaudeCAISSignature(raw) &&
+		!internalsignature.IsValidClaudeThinkingSignature(raw, internalsignature.ClaudeSignatureValidationOptions{Strict: true}) {
+		return false
+	}
+	return hasClaudeSignatureTopLevelTrailer(raw)
+}
+
+func hasClaudeSignatureTopLevelTrailer(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if s == "" {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(decoded) == 0 {
+		return false
+	}
+	if s[0] == 'R' || s[0] == 'Q' {
+		decoded, err = base64.StdEncoding.DecodeString(string(decoded))
+		if err != nil || len(decoded) == 0 {
+			return false
+		}
+	}
+	hasTrailer := false
+	pos := 0
+	for pos < len(decoded) {
+		num, typ, n := protowire.ConsumeTag(decoded[pos:])
+		if n < 0 {
+			return false
+		}
+		pos += n
+		m := protowire.ConsumeFieldValue(num, typ, decoded[pos:])
+		if m < 0 {
+			return false
+		}
+		if num == 3 && typ == protowire.VarintType {
+			hasTrailer = true
+		}
+		pos += m
+	}
+	return hasTrailer
 }
 
 func parseSignatureBytes(sigStr string) ([]byte, string) {

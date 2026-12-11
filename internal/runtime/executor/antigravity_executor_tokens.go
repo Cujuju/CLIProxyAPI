@@ -168,6 +168,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	)
 	for {
 		attemptReq := httpReq
+		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 		var errDo error
 		httpResp, errDo = helps.DoHTTP(helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens"), attemptReq)
 		if errDo != nil {

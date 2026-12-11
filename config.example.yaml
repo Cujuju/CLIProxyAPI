@@ -847,6 +847,7 @@ upstream:
 #     - name: codex-1
 #       prefix: "test" # optional: require calls like "test/gpt-5-codex" to target this credential
 #       disable-cooling: false # optional override: true disables cooling, false enables it; omit to inherit global
+#       disable-image-generation: "chat" # optional override (false, true, "chat", "passthrough"); omit to inherit global multimedia.disable-image-generation (also supported per key)
 #       request-retry: 3 # optional per-auth override; 0 disables additional rounds; omit or set < 0 to inherit global
 #       request-scoped-errors: # optional: custom rules to classify upstream errors by status and body patterns
 #         - status: 400
@@ -1415,6 +1416,13 @@ oauth:
       # When true, validates full Claude protobuf tree (Field 2 -> Field 1 structure).
       # When false (default), only checks R/E prefix + base64 + first byte 0x12.
       # signature-bypass-strict: false
+
+    # Google AI Ultra OAuth settings.
+    # Disabled until client-id, client-secret, and client-version are all configured.
+    # google-ultra:
+    #   client-id: ""
+    #   client-secret: ""
+    #   client-version: ""
 
     # Devin provider behavior.
     # devin:
