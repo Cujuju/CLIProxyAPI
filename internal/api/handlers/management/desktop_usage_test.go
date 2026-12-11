@@ -482,6 +482,37 @@ func TestDesktopPlanReportsCodexPlanWithoutMultiple(t *testing.T) {
 	}
 }
 
+func TestDesktopPlanReportsAntigravityPaidTier(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]any
+		tier     string
+		label    string
+	}{
+		{"pro", map[string]any{"paid_tier": "g1-pro-tier"}, "g1-pro-tier", "AI Pro"},
+		{"ultra", map[string]any{"paid_tier": "g1-ultra-tier", "current_tier": "standard-tier"}, "g1-ultra-tier", "AI Ultra"},
+		{"free", map[string]any{"paid_tier": "", "current_tier": "free-tier"}, "free-tier", "Free"},
+		{"unknown tier keeps its id", map[string]any{"paid_tier": "g1-new-tier"}, "g1-new-tier", "g1-new-tier"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := desktopPlan(&coreauth.Auth{Provider: "antigravity", Metadata: tc.metadata})
+			if plan == nil || plan["tier"] != tc.tier || plan["type"] != tc.tier || plan["label"] != tc.label || plan["multiplier"] != nil {
+				t.Fatalf("plan = %+v", plan)
+			}
+		})
+	}
+	// A credits lookup's paid tier wins over the stored one, so a login made before tiers were stored reports it.
+	auth := &coreauth.Auth{ID: "antigravity-plan-hint-test.json", Provider: "antigravity", Metadata: map[string]any{"project_id": "p", "paid_tier": "g1-pro-tier"}}
+	coreauth.SetAntigravityCreditsHintForAuth(auth, coreauth.AntigravityCreditsHint{Known: true, PaidTierID: "g1-ultra-tier", UpdatedAt: time.Now()})
+	if plan := desktopPlan(auth); plan == nil || plan["tier"] != "g1-ultra-tier" || plan["label"] != "AI Ultra" {
+		t.Fatalf("hinted plan = %+v", plan)
+	}
+	// An existing login whose tier was never discovered reports no plan.
+	if plan := desktopPlan(&coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{"project_id": "p"}}); plan != nil {
+		t.Fatalf("undiscovered plan = %+v", plan)
+	}
+}
+
 func TestDesktopResetCreditsReportsStoredLookup(t *testing.T) {
 	auth := &coreauth.Auth{Provider: "codex", Metadata: map[string]any{
 		"reset_credits_available": float64(1), "reset_credits_applicable": float64(0), "reset_credits_checked_at": "2026-10-26T12:00:00Z",
