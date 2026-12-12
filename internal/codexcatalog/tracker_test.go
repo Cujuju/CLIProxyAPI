@@ -77,11 +77,34 @@ func TestRefreshFailureBacksOffAndKeepsTheLastList(t *testing.T) {
 	if errRefresh := tracker.Refresh(context.Background(), auth); errRefresh == nil {
 		t.Fatal("Refresh succeeded, want the fetch error")
 	}
-	if !tracker.inBackoff(auth.ID) {
+	if !tracker.inBackoff(auth) {
 		t.Fatal("a failed lookup must back off")
 	}
 	if list, ok := registry.CodexAccountModels(auth.ID); !ok || len(list.Models) != 1 {
 		t.Fatalf("a failed lookup dropped the last list: %+v", list)
+	}
+}
+
+// A credential registered under a backed-off ID is looked up on the next check.
+func TestRefreshStaleLooksUpAReplacementDespiteTheOldBackoff(t *testing.T) {
+	fail := true
+	calls := 0
+	tracker := newTestTracker(t, func(context.Context, *config.Config, *coreauth.Auth, string) ([]byte, error) {
+		calls++
+		if fail {
+			return nil, errors.New("chatgpt.com unavailable")
+		}
+		return []byte(trackerTestBody), nil
+	}, trackerTestAuth("tracker-replaced"))
+	tracker.RefreshStale(context.Background())
+	fail = false
+	tracker.manager.Remove(context.Background(), "tracker-replaced")
+	if _, errRegister := tracker.manager.Register(context.Background(), trackerTestAuth("tracker-replaced")); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	tracker.RefreshStale(context.Background())
+	if calls != 2 {
+		t.Fatalf("lookups = %d, want the replacement looked up despite the old credential's backoff", calls)
 	}
 }
 

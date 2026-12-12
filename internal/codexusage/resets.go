@@ -153,15 +153,27 @@ type Tracker struct {
 	spacing time.Duration
 
 	mu      sync.Mutex
-	backoff map[string]time.Time
+	backoff map[string]RegistrationTime
 	// lookedUp is each credential's last successful lookup by this process. Usage windows live
 	// only in memory, so a lookup saved before a restart does not count as fresh.
-	lookedUp map[string]time.Time
+	lookedUp map[string]RegistrationTime
+}
+
+// RegistrationTime is a time recorded for one registration of a credential ID. A credential
+// re-registered under the same ID gets a new RegistrationEpoch, so the time no longer applies.
+type RegistrationTime struct {
+	Epoch uint64
+	At    time.Time
+}
+
+// For returns the recorded time when it belongs to auth's current registration.
+func (r RegistrationTime) For(auth *coreauth.Auth) (time.Time, bool) {
+	return r.At, !r.At.IsZero() && r.Epoch == auth.RegistrationEpoch
 }
 
 // NewTracker builds a tracker over manager. cfg supplies the live config.
 func NewTracker(manager *coreauth.Manager, cfg func() *config.Config) *Tracker {
-	return &Tracker{manager: manager, config: cfg, fetch: fetchDocument, now: time.Now, spacing: requestSpacing, backoff: map[string]time.Time{}, lookedUp: map[string]time.Time{}}
+	return &Tracker{manager: manager, config: cfg, fetch: fetchDocument, now: time.Now, spacing: requestSpacing, backoff: map[string]RegistrationTime{}, lookedUp: map[string]RegistrationTime{}}
 }
 
 // Run refreshes stale credentials immediately and then every CheckInterval until ctx ends.
@@ -184,7 +196,7 @@ func (t *Tracker) RefreshStale(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !Eligible(auth) || !t.isStale(auth) || t.inBackoff(auth.ID) {
+		if !Eligible(auth) || !t.isStale(auth) || t.inBackoff(auth) {
 			continue
 		}
 		if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(t.now()) {
@@ -232,7 +244,7 @@ func (t *Tracker) Refresh(ctx context.Context, auth *coreauth.Auth) error {
 		errFetch = json.Unmarshal(body, &doc)
 	}
 	if errFetch != nil {
-		t.setBackoff(auth.ID, t.now().Add(MaxAge))
+		t.setBackoff(auth, t.now().Add(MaxAge))
 		return errFetch
 	}
 	if windows, ok := doc.quotaWindows(lookedUpAt); ok {
@@ -280,9 +292,9 @@ func (t *Tracker) Refresh(ctx context.Context, auth *coreauth.Auth) error {
 		return nil
 	}
 	if errModify == nil {
-		t.setBackoff(auth.ID, time.Time{})
+		t.setBackoff(auth, time.Time{})
 		t.mu.Lock()
-		t.lookedUp[auth.ID] = lookedUpAt
+		t.lookedUp[auth.ID] = RegistrationTime{Epoch: auth.RegistrationEpoch, At: lookedUpAt}
 		t.mu.Unlock()
 	}
 	return errModify
@@ -321,26 +333,26 @@ func Eligible(auth *coreauth.Auth) bool {
 
 func (t *Tracker) isStale(auth *coreauth.Auth) bool {
 	t.mu.Lock()
-	lookedUpAt, ok := t.lookedUp[auth.ID]
+	lookedUpAt, ok := t.lookedUp[auth.ID].For(auth)
 	t.mu.Unlock()
 	return !ok || t.now().Sub(lookedUpAt) > MaxAge
 }
 
-func (t *Tracker) inBackoff(authID string) bool {
+func (t *Tracker) inBackoff(auth *coreauth.Auth) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	until, ok := t.backoff[authID]
+	until, ok := t.backoff[auth.ID].For(auth)
 	return ok && t.now().Before(until)
 }
 
-func (t *Tracker) setBackoff(authID string, until time.Time) {
+func (t *Tracker) setBackoff(auth *coreauth.Auth, until time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if until.IsZero() {
-		delete(t.backoff, authID)
+		delete(t.backoff, auth.ID)
 		return
 	}
-	t.backoff[authID] = until
+	t.backoff[auth.ID] = RegistrationTime{Epoch: auth.RegistrationEpoch, At: until}
 }
 
 func (t *Tracker) wait(ctx context.Context) {

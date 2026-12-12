@@ -130,6 +130,27 @@ func TestRefreshClearsCreditsTheAccountNoLongerReports(t *testing.T) {
 	}
 }
 
+// A credential registered under a recently looked-up or backed-off ID is looked up on the next check.
+func TestRefreshStaleLooksUpAReplacementCredentialAtOnce(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failing=%v", failing), func(t *testing.T) {
+			f := newFixture(t, codexOAuth("a"))
+			f.failing = failing
+			f.tracker.RefreshStale(context.Background())
+			f.failing = false
+			f.manager.Remove(context.Background(), "a")
+			if _, errRegister := f.manager.Register(context.Background(), codexOAuth("a")); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			f.now = f.now.Add(CheckInterval)
+			f.tracker.RefreshStale(context.Background())
+			if f.calls["a"] != 2 {
+				t.Fatalf("replacement inherited the old credential's schedule: %v", f.calls)
+			}
+		})
+	}
+}
+
 func TestRefreshBacksOffAfterAFailure(t *testing.T) {
 	f := newFixture(t, codexOAuth("a"))
 	f.failing = true
