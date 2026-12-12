@@ -50,12 +50,12 @@ type Tracker struct {
 	spacing time.Duration
 
 	mu      sync.Mutex
-	backoff map[string]time.Time
+	backoff map[string]codexusage.RegistrationTime
 }
 
 // NewTracker builds a tracker over manager. cfg supplies the live config.
 func NewTracker(manager *coreauth.Manager, cfg func() *config.Config) *Tracker {
-	return &Tracker{manager: manager, config: cfg, fetch: fetchModels, now: time.Now, spacing: requestSpacing, backoff: map[string]time.Time{}}
+	return &Tracker{manager: manager, config: cfg, fetch: fetchModels, now: time.Now, spacing: requestSpacing, backoff: map[string]codexusage.RegistrationTime{}}
 }
 
 // Run refreshes stale credentials immediately and then every CheckInterval until ctx ends.
@@ -78,7 +78,7 @@ func (t *Tracker) RefreshStale(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !codexusage.Eligible(auth) || !t.isStale(auth) || t.inBackoff(auth.ID) {
+		if !codexusage.Eligible(auth) || !t.isStale(auth) || t.inBackoff(auth) {
 			continue
 		}
 		if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(t.now()) {
@@ -103,10 +103,10 @@ func (t *Tracker) Refresh(ctx context.Context, auth *coreauth.Auth) error {
 		models, errFetch = registry.ParseCodexAccountModels(body)
 	}
 	if errFetch != nil {
-		t.setBackoff(auth.ID, t.now().Add(failureBackoff))
+		t.setBackoff(auth, t.now().Add(failureBackoff))
 		return errFetch
 	}
-	t.setBackoff(auth.ID, time.Time{})
+	t.setBackoff(auth, time.Time{})
 	registry.PublishCodexAccountModels(auth.ID, registry.CodexAccountModelList{
 		Models: models, AccountID: AccountID(auth), ClientVersion: clientVersion, FetchedAt: fetchedAt,
 	}, false)
@@ -136,21 +136,21 @@ func (t *Tracker) isStale(auth *coreauth.Auth) bool {
 	return !ok || list.Due() || list.AccountID != AccountID(auth) || t.now().Sub(list.FetchedAt) > MaxAge
 }
 
-func (t *Tracker) inBackoff(authID string) bool {
+func (t *Tracker) inBackoff(auth *coreauth.Auth) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	until, ok := t.backoff[authID]
+	until, ok := t.backoff[auth.ID].For(auth)
 	return ok && t.now().Before(until)
 }
 
-func (t *Tracker) setBackoff(authID string, until time.Time) {
+func (t *Tracker) setBackoff(auth *coreauth.Auth, until time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if until.IsZero() {
-		delete(t.backoff, authID)
+		delete(t.backoff, auth.ID)
 		return
 	}
-	t.backoff[authID] = until
+	t.backoff[auth.ID] = codexusage.RegistrationTime{Epoch: auth.RegistrationEpoch, At: until}
 }
 
 func (t *Tracker) wait(ctx context.Context) {
