@@ -280,3 +280,36 @@ func TestClaudeWithoutModeKeepsLoopbackRedirect(t *testing.T) {
 	}
 	_ = CancelOAuthSession(start["state"].(string))
 }
+
+func TestClaudeCodeModeRejectsFragmentFromAnotherSignIn(t *testing.T) {
+	installRecordingClaude(t)
+	router := headlessOAuthRouter(NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil))
+	start := startOAuthForTest(t, router, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=claude&mode=code", nil))
+	state, _ := start["state"].(string)
+	t.Cleanup(func() { CancelOAuthSession(state) })
+
+	body := `{"provider":"claude","state":"` + state + `","code":"other-code#other-state"}`
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/callback", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("callback status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	if !IsOAuthSessionPending(state, "anthropic") {
+		t.Fatal("a mismatched paste consumed the session")
+	}
+}
+
+func TestDeprecatedV0CodexRouteIgnoresMode(t *testing.T) {
+	installFakeCodexDevice(t, "v0@example.com")
+	gin.SetMode(gin.TestMode)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	router := gin.New()
+	router.GET("/v0/management/codex-auth-url", h.RequestCodexToken)
+	start := startOAuthForTest(t, router, httptest.NewRequest(http.MethodGet, "/v0/management/codex-auth-url?mode=device", nil))
+	t.Cleanup(func() { CancelOAuthSession(start["state"].(string)) })
+	if _, has := start["flow"]; has {
+		t.Fatalf("v0 start = %#v, want the unchanged browser login", start)
+	}
+}

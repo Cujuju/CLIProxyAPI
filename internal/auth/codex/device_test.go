@@ -121,3 +121,56 @@ func TestWaitForDeviceAuthorizationRejectsDeniedCode(t *testing.T) {
 		t.Fatalf("error = %v, want the denial surfaced", err)
 	}
 }
+
+func TestStartDeviceFlowBoundsAStalledRequest(t *testing.T) {
+	orig := deviceRequestTimeout
+	deviceRequestTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { deviceRequestTimeout = orig })
+	auth := &CodexAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}}
+	if _, err := auth.StartDeviceFlow(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want the request deadline", err)
+	}
+}
+
+func TestWaitForDeviceAuthorizationReportsExpiry(t *testing.T) {
+	auth := &CodexAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		return codexDeviceTestResponse(req, http.StatusForbidden, `{}`), nil
+	})}}
+	dc := &DeviceCode{DeviceAuthID: "dev-1", UserCode: "ABCD-EFGH", Interval: time.Hour, ExpiresAt: time.Now().Add(-time.Second)}
+	if _, err := auth.WaitForDeviceAuthorization(t.Context(), dc); !errors.Is(err, ErrDeviceCodeExpired) {
+		t.Fatalf("error = %v, want ErrDeviceCodeExpired", err)
+	}
+}
+
+func TestDeviceErrorsNeverEchoUpstreamBodies(t *testing.T) {
+	const secret = "sk-SENTINEL-do-not-log"
+	auth := &CodexAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return codexDeviceTestResponse(req, http.StatusBadRequest, `{"error":"access_denied","detail":"`+secret+`"}`), nil
+	})}}
+	dc := &DeviceCode{DeviceAuthID: "dev-1", UserCode: "ABCD-EFGH", Interval: time.Millisecond, ExpiresAt: time.Now().Add(time.Minute)}
+	_, err := auth.WaitForDeviceAuthorization(t.Context(), dc)
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "access_denied") {
+		t.Fatalf("error = %v, want the OAuth code without the body", err)
+	}
+	if got := upstreamOAuthError(http.StatusBadRequest, []byte(`{"error":"`+secret+` with spaces"}`)).Error(); strings.Contains(got, secret) {
+		t.Fatalf("free-form error leaked: %s", got)
+	}
+	if got := upstreamOAuthError(http.StatusUnauthorized, []byte(`{"error":{"code":"token_expired","message":"`+secret+`"}}`)).Error(); got != "status 401 (token_expired)" {
+		t.Fatalf("object error = %q", got)
+	}
+}
+
+func TestExchangeRejectsSuccessWithoutTokens(t *testing.T) {
+	auth := &CodexAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return codexDeviceTestResponse(req, http.StatusOK, `{}`), nil
+	})}}
+	if _, err := auth.ExchangeCodeForTokensWithRedirect(t.Context(), "code", DeviceTokenExchangeRedirectURI, &PKCECodes{CodeVerifier: "v"}); err == nil {
+		t.Fatal("a 200 without tokens was accepted as a login")
+	}
+}

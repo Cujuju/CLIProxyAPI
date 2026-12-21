@@ -3,9 +3,11 @@ package codex
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +27,13 @@ const (
 	// deviceDefaultPollInterval applies when OpenAI omits or garbles the interval.
 	deviceDefaultPollInterval = 5 * time.Second
 )
+
+// deviceRequestTimeout bounds each device-login HTTP request so a stalled one fails instead of hanging.
+// Credential acquisition only (AGENTS.md timeout rule). A variable so tests can shorten it.
+var deviceRequestTimeout = 30 * time.Second
+
+// ErrDeviceCodeExpired reports a device code the user did not approve before it expired.
+var ErrDeviceCodeExpired = errors.New("codex device code expired before it was approved")
 
 // DeviceCode is a started device login: show UserCode at VerificationURI, then poll.
 type DeviceCode struct {
@@ -58,7 +67,7 @@ func (o *CodexAuth) StartDeviceFlow(ctx context.Context) (*DeviceCode, error) {
 		if status == http.StatusNotFound {
 			return nil, fmt.Errorf("codex device endpoint is unavailable (status %d)", status)
 		}
-		return nil, fmt.Errorf("codex device code request failed with status %d: %s", status, bodyOrPlaceholder(respBody))
+		return nil, fmt.Errorf("codex device code request failed: %w", upstreamOAuthError(status, respBody))
 	}
 	var parsed deviceUserCodeResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
@@ -82,7 +91,7 @@ func (o *CodexAuth) StartDeviceFlow(ctx context.Context) (*DeviceCode, error) {
 }
 
 // WaitForDeviceAuthorization polls until the user approves the code, then exchanges it for tokens.
-// It returns ctx.Err() when ctx is cancelled.
+// It returns ErrDeviceCodeExpired after dc.ExpiresAt, and ctx.Err() when ctx is cancelled.
 func (o *CodexAuth) WaitForDeviceAuthorization(ctx context.Context, dc *DeviceCode) (*CodexAuthBundle, error) {
 	if dc == nil {
 		return nil, fmt.Errorf("codex device code is required")
@@ -97,7 +106,9 @@ func (o *CodexAuth) WaitForDeviceAuthorization(ctx context.Context, dc *DeviceCo
 	if authCode == "" || codeVerifier == "" || codeChallenge == "" {
 		return nil, fmt.Errorf("codex device flow token response missing required fields")
 	}
-	bundle, err := o.ExchangeCodeForTokensWithRedirect(ctx, authCode, DeviceTokenExchangeRedirectURI, &PKCECodes{
+	exchangeCtx, cancel := context.WithTimeout(ctx, deviceRequestTimeout)
+	defer cancel()
+	bundle, err := o.ExchangeCodeForTokensWithRedirect(exchangeCtx, authCode, DeviceTokenExchangeRedirectURI, &PKCECodes{
 		CodeVerifier:  codeVerifier,
 		CodeChallenge: codeChallenge,
 	})
@@ -108,15 +119,26 @@ func (o *CodexAuth) WaitForDeviceAuthorization(ctx context.Context, dc *DeviceCo
 }
 
 func (o *CodexAuth) pollDeviceToken(ctx context.Context, dc *DeviceCode) (*deviceTokenResponse, error) {
+	expiresAt := dc.ExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = time.Now().Add(DeviceTimeout)
+	}
+	pollCtx, cancel := context.WithDeadline(ctx, expiresAt)
+	defer cancel()
+	// expired maps the code's own deadline to ErrDeviceCodeExpired; a caller cancel keeps ctx.Err().
+	expired := func(err error) error {
+		if ctx.Err() == nil && errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
+			return ErrDeviceCodeExpired
+		}
+		return err
+	}
+
 	payload := map[string]string{"device_auth_id": dc.DeviceAuthID, "user_code": dc.UserCode}
 	for {
-		if !dc.ExpiresAt.IsZero() && time.Now().After(dc.ExpiresAt) {
-			return nil, fmt.Errorf("codex device authentication timed out after %s", DeviceTimeout)
-		}
-		respBody, status, err := o.postDeviceJSON(ctx, deviceTokenURL, payload)
+		respBody, status, err := o.postDeviceJSON(pollCtx, deviceTokenURL, payload)
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+			if pollCtx.Err() != nil {
+				return nil, expired(pollCtx.Err())
 			}
 			return nil, fmt.Errorf("failed to poll codex device token: %w", err)
 		}
@@ -130,22 +152,25 @@ func (o *CodexAuth) pollDeviceToken(ctx context.Context, dc *DeviceCode) (*devic
 		// OpenAI answers 403/404 while the code is still awaiting approval.
 		case status == http.StatusForbidden || status == http.StatusNotFound:
 			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			case <-pollCtx.Done():
+				return nil, expired(pollCtx.Err())
 			case <-time.After(dc.Interval):
 			}
 		default:
-			return nil, fmt.Errorf("codex device token polling failed with status %d: %s", status, bodyOrPlaceholder(respBody))
+			return nil, fmt.Errorf("codex device token polling failed: %w", upstreamOAuthError(status, respBody))
 		}
 	}
 }
 
+// postDeviceJSON posts payload, bounded by deviceRequestTimeout.
 func (o *CodexAuth) postDeviceJSON(ctx context.Context, endpoint string, payload any) ([]byte, int, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	reqCtx, cancel := context.WithTimeout(ctx, deviceRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -186,9 +211,40 @@ func parseDevicePollInterval(raw json.RawMessage) time.Duration {
 
 func isSuccessStatus(code int) bool { return code >= 200 && code < 300 }
 
-func bodyOrPlaceholder(body []byte) string {
-	if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
-		return trimmed
+// oauthErrorCodePattern admits OAuth error codes (`access_denied`, `invalid_grant`) and nothing free-form.
+var oauthErrorCodePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// upstreamOAuthError describes a failed OpenAI auth response by status and OAuth error code only.
+// The body is never echoed: it may carry codes, tokens or account details that reach logs and /oauth/status.
+func upstreamOAuthError(status int, body []byte) error {
+	var parsed struct {
+		Error json.RawMessage `json:"error"`
 	}
-	return "empty response body"
+	code := ""
+	if json.Unmarshal(body, &parsed) == nil && len(parsed.Error) > 0 {
+		var asString string
+		var asObject struct {
+			Code string `json:"code"`
+			Type string `json:"type"`
+		}
+		switch {
+		case json.Unmarshal(parsed.Error, &asString) == nil:
+			code = asString
+		case json.Unmarshal(parsed.Error, &asObject) == nil:
+			code = firstNonEmptyString(asObject.Code, asObject.Type)
+		}
+	}
+	if code = strings.TrimSpace(code); oauthErrorCodePattern.MatchString(code) {
+		return fmt.Errorf("status %d (%s)", status, code)
+	}
+	return fmt.Errorf("status %d", status)
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

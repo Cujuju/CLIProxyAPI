@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -37,18 +38,14 @@ type codexDeviceOAuthService interface {
 
 var newCodexDeviceOAuthService = func(cfg *config.Config) codexDeviceOAuthService { return codex.NewCodexAuth(cfg) }
 
-// oauthRequestedMode returns the lower-cased `mode` from the query, else the POST body.
+// oauthRequestedMode returns the lower-cased `mode` StartOAuthV8 resolved from the query or POST body.
 func oauthRequestedMode(c *gin.Context) string {
 	if c == nil {
 		return ""
 	}
-	if mode := strings.TrimSpace(c.Query("mode")); mode != "" {
-		return strings.ToLower(mode)
-	}
-	if mode, ok := oauthSessionExtraMetadataFromContext(c)["mode"].(string); ok {
-		return strings.ToLower(strings.TrimSpace(mode))
-	}
-	return ""
+	mode, _ := c.Get(oauthSessionModeContextKey)
+	modeStr, _ := mode.(string)
+	return modeStr
 }
 
 // buildCodexOAuthRecord names and labels a Codex login the same way for every flow.
@@ -95,7 +92,8 @@ func (h *Handler) requestCodexDeviceToken(c *gin.Context) {
 	sessionProxyURL := oauthSessionProxyURLFromContext(c)
 	authSvc := newCodexDeviceOAuthService(h.oauthConfigWithProxy(sessionProxyURL))
 
-	deviceCode, errStart := authSvc.StartDeviceFlow(ctx)
+	// The user-code request belongs to this HTTP call: a caller that disconnects stops it.
+	deviceCode, errStart := authSvc.StartDeviceFlow(PopulateAuthContext(c.Request.Context(), c))
 	if errStart != nil {
 		log.Errorf("Failed to start Codex device flow: %s", redactSessionProxyInString(errStart.Error(), sessionProxyURL))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start device authorization flow"})
@@ -130,7 +128,12 @@ func (h *Handler) requestCodexDeviceToken(c *gin.Context) {
 		if !IsOAuthSessionPending(state, "codex") {
 			return
 		}
+		if errors.Is(errWait, codex.ErrDeviceCodeExpired) {
+			SetOAuthSessionError(state, "Device code expired before it was approved")
+			return
+		}
 		if errWait != nil {
+			// codex errors carry status and OAuth error code only, never upstream bodies.
 			log.Errorf("Codex device authentication failed: %s", redactSessionProxyInString(errWait.Error(), sessionProxyURL))
 			SetOAuthSessionError(state, redactSessionProxyInString(oauthSessionErrorWithCause("Authentication failed", errWait), sessionProxyURL))
 			return
