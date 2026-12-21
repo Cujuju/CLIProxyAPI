@@ -306,7 +306,7 @@ func readCatalogSource(ctx context.Context, source string) ([]byte, error) {
 		if closeTransport != nil {
 			defer closeTransport()
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, currentCatalogFetchTimeout())
+		attemptCtx, cancel := WithCatalogFetchTimeout(ctx)
 		defer cancel()
 
 		req, errRequest := http.NewRequestWithContext(attemptCtx, http.MethodGet, source, nil)
@@ -442,6 +442,11 @@ var catalogRuntime struct {
 	proxyProvider    func() string
 	proxyProviderSeq uint64
 	fetchTimeout     time.Duration
+}
+
+// WithCatalogFetchTimeout bounds remote catalog discovery independently of model execution.
+func WithCatalogFetchTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, currentCatalogFetchTimeout())
 }
 
 func currentCatalogFetchTimeout() time.Duration {

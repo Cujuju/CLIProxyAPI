@@ -1928,6 +1928,27 @@ var (
 	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
 )
 
+// SetModelMissResolver installs account catalog discovery for requests without a registered route.
+func (m *Manager) SetModelMissResolver(resolve func(context.Context, string)) {
+	m.mu.Lock()
+	m.modelMissResolver = resolve
+	m.mu.Unlock()
+}
+
+// DiscoverMissingModel updates catalogs only. The caller must resolve the request again.
+func (m *Manager) DiscoverMissingModel(ctx context.Context, model string) {
+	if ctx == nil || ctx.Err() != nil || m.HomeEnabled() {
+		return
+	}
+	m.mu.RLock()
+	resolve := m.modelMissResolver
+	m.mu.RUnlock()
+	if resolve != nil {
+		resolve(ctx, model)
+	}
+	m.EnsureLazyAntigravityCatalog(ctx, model)
+}
+
 // SetLazyAntigravityCatalogResolver installs the service-owned, demand-only catalog discovery callback.
 func (m *Manager) SetLazyAntigravityCatalogResolver(f func(context.Context, string)) {
 	m.mu.Lock()

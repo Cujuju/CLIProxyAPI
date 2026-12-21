@@ -186,6 +186,10 @@ func (s *Service) Run(ctx context.Context) error {
 	var codexModels *codexcatalog.Tracker
 	if !homeEnabled {
 		codexModels = s.newCodexModelTracker()
+		if s.coreManager != nil {
+			s.coreManager.SetModelMissResolver(s.discoverClaudeModel)
+			defer s.coreManager.SetModelMissResolver(nil)
+		}
 	}
 
 	s.serverErr = make(chan error, 1)
@@ -251,6 +255,7 @@ func (s *Service) Run(ctx context.Context) error {
 		go s.runClaudeUsagePolling(ctx)
 		go s.runCodexUsagePolling(ctx)
 		go s.runCodexModelRefresh(ctx, codexModels)
+		go s.runClaudeModelRefresh(ctx)
 		go s.runSessionAffinitySaving(ctx)
 	}
 

@@ -727,6 +727,7 @@ func (s *Service) applyCoreAuthRemoval(ctx context.Context, id string) {
 	}
 	// Unconditional: when the credential was already gone, its provider is unknown here.
 	registry.ForgetCodexAccountModels(id)
+	s.claudeModels.forget(id)
 	if strings.EqualFold(provider, "xai") {
 		executor.CloseXAIWebsocketSessionsForAuthID(id, "auth_removed")
 	}
