@@ -158,12 +158,6 @@ func TestDeviceErrorsNeverEchoUpstreamBodies(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "access_denied") {
 		t.Fatalf("error = %v, want the OAuth code without the body", err)
 	}
-	if got := upstreamOAuthError(http.StatusBadRequest, []byte(`{"error":"`+secret+` with spaces"}`)).Error(); strings.Contains(got, secret) {
-		t.Fatalf("free-form error leaked: %s", got)
-	}
-	if got := upstreamOAuthError(http.StatusUnauthorized, []byte(`{"error":{"code":"token_expired","message":"`+secret+`"}}`)).Error(); got != "status 401 (token_expired)" {
-		t.Fatalf("object error = %q", got)
-	}
 }
 
 func TestExchangeRejectsSuccessWithoutTokens(t *testing.T) {

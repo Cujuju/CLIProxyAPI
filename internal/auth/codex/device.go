@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 )
 
 // Device-code login endpoints, as used by `codex login --device-auth`.
@@ -67,7 +67,7 @@ func (o *CodexAuth) StartDeviceFlow(ctx context.Context) (*DeviceCode, error) {
 		if status == http.StatusNotFound {
 			return nil, fmt.Errorf("codex device endpoint is unavailable (status %d)", status)
 		}
-		return nil, fmt.Errorf("codex device code request failed: %w", upstreamOAuthError(status, respBody))
+		return nil, fmt.Errorf("codex device code request failed: %w", baseauth.OAuthErrorSummary(status, respBody))
 	}
 	var parsed deviceUserCodeResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
@@ -157,7 +157,7 @@ func (o *CodexAuth) pollDeviceToken(ctx context.Context, dc *DeviceCode) (*devic
 			case <-time.After(dc.Interval):
 			}
 		default:
-			return nil, fmt.Errorf("codex device token polling failed: %w", upstreamOAuthError(status, respBody))
+			return nil, fmt.Errorf("codex device token polling failed: %w", baseauth.OAuthErrorSummary(status, respBody))
 		}
 	}
 }
@@ -210,41 +210,3 @@ func parseDevicePollInterval(raw json.RawMessage) time.Duration {
 }
 
 func isSuccessStatus(code int) bool { return code >= 200 && code < 300 }
-
-// oauthErrorCodePattern admits OAuth error codes (`access_denied`, `invalid_grant`) and nothing free-form.
-var oauthErrorCodePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-
-// upstreamOAuthError describes a failed OpenAI auth response by status and OAuth error code only.
-// The body is never echoed: it may carry codes, tokens or account details that reach logs and /oauth/status.
-func upstreamOAuthError(status int, body []byte) error {
-	var parsed struct {
-		Error json.RawMessage `json:"error"`
-	}
-	code := ""
-	if json.Unmarshal(body, &parsed) == nil && len(parsed.Error) > 0 {
-		var asString string
-		var asObject struct {
-			Code string `json:"code"`
-			Type string `json:"type"`
-		}
-		switch {
-		case json.Unmarshal(parsed.Error, &asString) == nil:
-			code = asString
-		case json.Unmarshal(parsed.Error, &asObject) == nil:
-			code = firstNonEmptyString(asObject.Code, asObject.Type)
-		}
-	}
-	if code = strings.TrimSpace(code); oauthErrorCodePattern.MatchString(code) {
-		return fmt.Errorf("status %d (%s)", status, code)
-	}
-	return fmt.Errorf("status %d", status)
-}
-
-func firstNonEmptyString(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
-}

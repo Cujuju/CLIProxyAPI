@@ -1077,3 +1077,21 @@ func TestManualRedirectURIAppliesToAuthorizeAndExchange(t *testing.T) {
 		t.Fatalf("reset redirect_uri = %q, want loopback %q", got, RedirectURI)
 	}
 }
+
+func TestExchangeCodeForTokensRejectsEmptySuccessAndHidesErrorBodies(t *testing.T) {
+	const secret = "sk-SENTINEL-do-not-log"
+	status, body := http.StatusOK, `{}`
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := jsonResponse(req, body)
+		resp.StatusCode = status
+		return resp, nil
+	})}}
+	if _, err := auth.ExchangeCodeForTokens(t.Context(), "code", "state", &PKCECodes{CodeVerifier: "v"}); err == nil {
+		t.Fatal("a 200 without tokens was accepted as a login")
+	}
+	status, body = http.StatusBadRequest, `{"error":"invalid_grant","detail":"`+secret+`"}`
+	_, err := auth.ExchangeCodeForTokens(t.Context(), "code", "state", &PKCECodes{CodeVerifier: "v"})
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "invalid_grant") {
+		t.Fatalf("error = %v, want the OAuth code without the body", err)
+	}
+}
