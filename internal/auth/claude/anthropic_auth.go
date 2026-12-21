@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -30,10 +31,13 @@ const (
 	ProfileURL      = "https://api.anthropic.com/api/oauth/profile"
 	// RolesURL is the claude_cli role endpoint the native client queries right
 	// after a successful token exchange, alongside the profile lookup.
-	RolesURL         = "https://api.anthropic.com/api/oauth/claude_cli/roles"
-	ClientID         = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-	RedirectURI      = "http://localhost:54545/callback"
-	ClaudeOAuthScope = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+	RolesURL    = "https://api.anthropic.com/api/oauth/claude_cli/roles"
+	ClientID    = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+	RedirectURI = "http://localhost:54545/callback"
+	// ManualRedirectURI is Claude Code's hosted page that shows `code#state` to paste back.
+	// For sign-ins where the browser cannot reach this machine's loopback listener.
+	ManualRedirectURI = "https://platform.claude.com/oauth/code/callback"
+	ClaudeOAuthScope  = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
 
 	// Native Claude Code includes the Console scope when authorizing a new login.
 	// Keep the established token refresh scope unchanged.
@@ -202,6 +206,23 @@ type OAuthProfile struct {
 type ClaudeAuth struct {
 	httpClient     *http.Client
 	authorizeScope string
+	// redirectURI overrides RedirectURI for both authorize and exchange; empty means RedirectURI.
+	redirectURI string
+}
+
+// SetRedirectURI selects the redirect URI used by GenerateAuthURL and ExchangeCodeForTokens.
+// Both must agree, so set it before generating the URL. Empty restores RedirectURI.
+func (o *ClaudeAuth) SetRedirectURI(uri string) {
+	if o != nil {
+		o.redirectURI = strings.TrimSpace(uri)
+	}
+}
+
+func (o *ClaudeAuth) effectiveRedirectURI() string {
+	if o != nil && o.redirectURI != "" {
+		return o.redirectURI
+	}
+	return RedirectURI
 }
 
 func resolveClaudeAuthorizeScope(cfg *config.Config) string {
@@ -371,7 +392,7 @@ func (o *ClaudeAuth) GenerateAuthURL(state string, pkceCodes *PKCECodes) (string
 		"code":                  {"true"},
 		"client_id":             {ClientID},
 		"response_type":         {"code"},
-		"redirect_uri":          {RedirectURI},
+		"redirect_uri":          {o.effectiveRedirectURI()},
 		"scope":                 {scope},
 		"code_challenge":        {pkceCodes.CodeChallenge},
 		"code_challenge_method": {"S256"},
@@ -425,7 +446,7 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 	reqBody := authorizationCodeExchangeRequest{
 		GrantType:    "authorization_code",
 		Code:         newCode,
-		RedirectURI:  RedirectURI,
+		RedirectURI:  o.effectiveRedirectURI(),
 		ClientID:     ClientID,
 		CodeVerifier: pkceCodes.CodeVerifier,
 		State:        state,
@@ -466,13 +487,16 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 	// log.Debugf("Token response: %s", string(body))
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("token exchange failed: %w", baseauth.OAuthErrorSummary(resp.StatusCode, body))
 	}
-	// log.Debugf("Token response: %s", string(body))
 
 	var tokenResp tokenResponse
 	if err = json.Unmarshal(body, &tokenResp); err != nil {
 		return nil, fmt.Errorf("failed to parse token response: %w", err)
+	}
+	// A 200 without both tokens is not a login: saving it would store a credential that can never be used or renewed.
+	if strings.TrimSpace(tokenResp.AccessToken) == "" || strings.TrimSpace(tokenResp.RefreshToken) == "" {
+		return nil, fmt.Errorf("token exchange response is missing access_token or refresh_token")
 	}
 
 	deviceIDs, errDeviceIDs := GenerateDeviceIDPool()

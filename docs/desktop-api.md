@@ -518,6 +518,13 @@ the proxy reads it from the socket. Other attempts report `unsupported`.
    failure. Sessions time out after 5 minutes;
    `DELETE /oauth/session?state=<state>` cancels one.
 
+From a browser on another machine, add `mode=code`: Anthropic's hosted page shows
+`code#state`, and the response carries `"flow":"code"`. Post it as
+`POST /oauth/callback` `{"provider":"claude","state":"<state>","code":"<code#state>"}`.
+For Codex, `GET /oauth/auth-url?provider=codex&mode=device` returns `"flow":"device"`,
+`user_code` and `verification_uri`; the proxy polls until the user approves the code.
+An older proxy ignores `mode` and omits `flow`.
+
 ## Pool usage limit (429)
 
 When every credential serving a model is spent, the request fails with `429`

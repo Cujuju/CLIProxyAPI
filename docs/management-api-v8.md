@@ -221,6 +221,22 @@ after adoption via `POST /v8/management/credentials/verify` (`{"name":"<file>","
 The login response includes the authorization URL and a session `state` (plus `target_auth_id`
 when targeted). Use that state for status queries and cancellation.
 
+For a browser that cannot reach this machine's loopback (a remote or headless proxy),
+pass `mode` in the query or POST body. A provider without that mode ignores it and
+starts its default login; the response's `flow` names what started, so check it:
+
+- `mode=device` with `codex`: OpenAI's device-code login, as `codex login --device-auth`.
+  The response adds `"flow":"device"`, `user_code`, `verification_uri` (also in `url`),
+  `interval` and `expires_in` (seconds). The user enters `user_code` at
+  `verification_uri`; the proxy polls OpenAI and saves the login. Nothing is posted back.
+- `mode=code` with `claude`: the authorize URL redirects to Anthropic's hosted page
+  (`https://platform.claude.com/oauth/code/callback`), which shows `code#state` to copy.
+  The response adds `"flow":"code"`. Post it as `code` with the session `state` to the
+  callback below; the exchange uses the same hosted `redirect_uri`.
+
+Targeted recovery (`name`/`auth_index`) and `DELETE /v8/management/oauth/session`
+work the same in both modes.
+
 Callbacks accept `provider`, `state`, `code`, and `error` as GET query parameters
 or POST JSON fields. POST also accepts `redirect_url` containing the complete
 callback URL. If `provider` is omitted, it is inferred from the pending state;

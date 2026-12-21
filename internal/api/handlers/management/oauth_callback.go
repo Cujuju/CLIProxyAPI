@@ -119,6 +119,13 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "provider does not match state"})
 		return
 	}
+	// Anthropic's hosted page shows `code#state`; a fragment from another sign-in must not reach this session's exchange.
+	if strings.EqualFold(canonicalProvider, "anthropic") {
+		if _, fragmentState, hasFragment := strings.Cut(code, "#"); hasFragment && strings.TrimSpace(fragmentState) != state {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "code belongs to a different state"})
+			return
+		}
+	}
 
 	if _, errWrite := WriteOAuthCallbackFileForPendingSession(h.cfg.AuthDir, canonicalProvider, state, code, errMsg); errWrite != nil {
 		if errors.Is(errWrite, errOAuthSessionNotPending) {

@@ -24,6 +24,7 @@ const (
 	oauthSessionIsWebUIContextKey  = "management.oauth.is_webui"
 	oauthSessionMetadataContextKey = "management.oauth.metadata"
 	oauthSessionTargetContextKey   = "management.oauth.target"
+	oauthSessionModeContextKey     = "management.oauth.mode"
 )
 
 func oauthSessionTargetFromContext(c *gin.Context) (oauthRecoveryTarget, bool) {
@@ -141,6 +142,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	}
 
 	provider := strings.TrimSpace(c.Query("provider"))
+	mode := strings.TrimSpace(c.Query("mode"))
 	targetName := firstNonEmpty(strings.TrimSpace(c.Query("name")), strings.TrimSpace(c.Query("target_auth_id")), strings.TrimSpace(c.Query("auth_id")))
 	targetAuthIndex := strings.TrimSpace(c.Query("auth_index"))
 	verifyAfterLogin := strings.EqualFold(strings.TrimSpace(c.Query("verify")), "true") || strings.TrimSpace(c.Query("verify")) == "1"
@@ -187,6 +189,16 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 					if trimmed := strings.TrimSpace(strVal); trimmed != "" && targetName == "" {
 						targetName = trimmed
 					}
+				}
+			}
+			if rawMode, exists := bodyMap["mode"]; exists && rawMode != nil {
+				modeStr, ok := rawMode.(string)
+				if !ok {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid mode"})
+					return
+				}
+				if trimmed := strings.TrimSpace(modeStr); trimmed != "" && mode == "" {
+					mode = trimmed
 				}
 			}
 			if rawIdx, exists := bodyMap["auth_index"]; exists && rawIdx != nil {
@@ -399,6 +411,10 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	}
 
 	c.Set(oauthSessionProviderContextKey, provider)
+	// Only the v8 entry point sets a mode, so the deprecated v0 provider routes keep their contract.
+	if mode != "" {
+		c.Set(oauthSessionModeContextKey, strings.ToLower(mode))
+	}
 
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "":
