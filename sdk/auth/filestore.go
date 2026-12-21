@@ -109,6 +109,11 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 			return "", errOwner
 		}
 	}
+	if cliproxyauth.IsAntigravityCLIAuth(auth) {
+		if errConflict := checkAntigravityCLIFileConflict(path); errConflict != nil {
+			return "", errConflict
+		}
+	}
 
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)

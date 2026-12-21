@@ -230,12 +230,6 @@ func (h *Handler) requestAntigravityCLIToken(c *gin.Context) {
 		}
 		if errStatus == nil && signedIn {
 			record := buildAntigravityCLIRecord(email, existingCLI)
-			savedPath, errSave := h.saveTokenRecord(ctx, record)
-			if errSave != nil && strings.TrimSpace(savedPath) == "" {
-				log.WithError(errSave).Error("failed to save Antigravity CLI credential")
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save Antigravity CLI credential"})
-				return
-			}
 			state, errState := misc.GenerateRandomState()
 			if errState != nil {
 				log.WithError(errState).Error("failed to generate state parameter")
@@ -243,7 +237,17 @@ func (h *Handler) requestAntigravityCLIToken(c *gin.Context) {
 				return
 			}
 			RegisterOAuthSession(state, antigravityCLIProvider)
-			oauthSessions.CompleteWithAuth(state, record.ID)
+			_, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, antigravityCLIProvider, "", record, "Failed to save Antigravity CLI credential", true)
+			session, _ := oauthSessions.Get(state)
+			if !okSaved || !session.Adopted {
+				errMsg := firstNonEmpty(session.AdoptError, session.Status, "failed to adopt Antigravity CLI credential")
+				statusCode := http.StatusInternalServerError
+				if strings.Contains(strings.ToLower(errMsg), "non-cli") || strings.Contains(strings.ToLower(errMsg), "conflict") {
+					statusCode = http.StatusConflict
+				}
+				c.JSON(statusCode, gin.H{"error": errMsg})
+				return
+			}
 			go h.refreshAntigravityCLIAfterBind(record.ID)
 			c.JSON(http.StatusOK, gin.H{
 				"status":    "ok",

@@ -41,6 +41,10 @@ var (
 	ErrAntigravityCLINotFound = errors.New("antigravity cli (agy) not found on PATH")
 	// ErrAntigravityCLINotSignedIn is returned when `agy` is installed but not signed in.
 	ErrAntigravityCLINotSignedIn = errors.New("antigravity cli is not signed in; run 'agy login' or add Antigravity (CLI)")
+	// ErrAntigravityCLIAccountMismatch is returned when `agy` is signed into a different account than the bound credential.
+	ErrAntigravityCLIAccountMismatch = errors.New("antigravity cli is signed in as a different account")
+	// ErrAntigravityCLICredentialConflict is returned when saving a CLI credential would overwrite a non-CLI file.
+	ErrAntigravityCLICredentialConflict = errors.New("antigravity-cli credential path already belongs to a non-CLI credential")
 	// errAntigravityCLIStatusUnsupported marks older `agy` binaries that lack `login --status`.
 	errAntigravityCLIStatusUnsupported = errors.New("antigravity cli login --status unsupported")
 )
@@ -158,22 +162,53 @@ func readAntigravityCLITokenEmail() string {
 	return strings.TrimSpace(ojson.ParseBytes(raw).Get("id_token_email").Str)
 }
 
+func checkAntigravityCLIFileConflict(path string) error {
+	raw, errRead := os.ReadFile(path)
+	if errRead != nil {
+		if errors.Is(errRead, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to inspect %s: %w", filepath.Base(path), errRead)
+	}
+	if !ojson.ValidBytes(raw) {
+		return fmt.Errorf("%w: %s", ErrAntigravityCLICredentialConflict, filepath.Base(path))
+	}
+	top := ojson.ParseBytes(raw)
+	provider := strings.TrimSpace(top.Get("type").Str)
+	mode := strings.TrimSpace(top.Get("auth_mode").Str)
+	if !strings.EqualFold(provider, "antigravity") || !strings.EqualFold(mode, "cli") {
+		return fmt.Errorf("%w: %s", ErrAntigravityCLICredentialConflict, filepath.Base(path))
+	}
+	return nil
+}
+
 // FetchAntigravityCLIQuota runs the official CLI's /usage command for the
 // account the CLI is signed into. It sends no model request. The CLI comes only
 // from PATH, so the management config API cannot choose what the proxy runs.
 func FetchAntigravityCLIQuota(ctx context.Context) ([]AntigravityQuotaBucket, error) {
+	return FetchAntigravityCLIQuotaForAccount(ctx, "")
+}
+
+// FetchAntigravityCLIQuotaForAccount runs the official CLI's /usage command and,
+// when expectedEmail is non-empty and the CLI reports an email, rejects quota
+// from a different signed-in account.
+func FetchAntigravityCLIQuotaForAccount(ctx context.Context, expectedEmail string) ([]AntigravityQuotaBucket, error) {
 	resolved, err := lookPathAntigravityCLI()
 	if err != nil {
 		return nil, err
 	}
 	// Check sign-in status first so an unsigned-in CLI or status failure fails
 	// immediately instead of blocking 30s waiting for interactive OAuth on `/usage`.
-	signedIn, _, errStatus := checkAntigravityCLIStatusWithBinary(ctx, resolved)
+	signedIn, email, errStatus := checkAntigravityCLIStatusWithBinary(ctx, resolved)
 	if errStatus == nil && !signedIn {
 		return nil, ErrAntigravityCLINotSignedIn
 	}
 	if errStatus != nil && !errors.Is(errStatus, errAntigravityCLIStatusUnsupported) {
 		return nil, errStatus
+	}
+	expectedEmail = strings.TrimSpace(expectedEmail)
+	if expectedEmail != "" && email != "" && !strings.EqualFold(expectedEmail, email) {
+		return nil, fmt.Errorf("%w: bound to %s, CLI signed in as %s", ErrAntigravityCLIAccountMismatch, expectedEmail, email)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)

@@ -362,6 +362,9 @@ func (h *Handler) usageWindowsPayloadForManager(now time.Time, manager *coreauth
 			}
 		}
 		credential["can_refresh"] = firstEligibleUsageLookupIndex(lookups, auth) != noEligibleUsageLookup
+		if coreauth.IsAntigravityCLIAuth(auth) {
+			credential[coreauth.AttributeAntigravityAuthMode] = coreauth.AntigravityAuthModeCLI
+		}
 		if apiKey, ok := entry["api_key"]; ok {
 			credential["api_key"] = apiKey
 		}

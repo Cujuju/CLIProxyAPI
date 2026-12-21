@@ -29,7 +29,10 @@ var (
 )
 
 // antigravityCLIQuotaFetcher reads quota from the official CLI. Tests replace it.
-var antigravityCLIQuotaFetcher = sdkauth.FetchAntigravityCLIQuota
+var antigravityCLIQuotaFetcher func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error)
+
+// antigravityCLIQuotaAccountFetcher is the default account-checked CLI fetcher.
+var antigravityCLIQuotaAccountFetcher = sdkauth.FetchAntigravityCLIQuotaForAccount
 
 // antigravityCLIQuota schedules CLI runs. One CLI login serves the process, like
 // the package-level capability cache serves direct mode.
@@ -159,7 +162,12 @@ func (s *Service) refreshAntigravityCLIQuota(ctx context.Context) (string, error
 		return last.id, last.err
 	}
 	requestedAt := antigravityNowFunc()
-	buckets, err := antigravityCLIQuotaFetcher(ctx)
+	var buckets []sdkauth.AntigravityQuotaBucket
+	if antigravityCLIQuotaFetcher != nil {
+		buckets, err = antigravityCLIQuotaFetcher(ctx)
+	} else {
+		buckets, err = antigravityCLIQuotaAccountFetcher(ctx, targetEmail)
+	}
 	if err == nil {
 		lookedUpAt := antigravityNowFunc()
 		_, err = s.coreManager.ObserveQuotaLookupWindows(ctx, auth.ID, antigravitySummaryWindows(buckets, requestedAt), lookedUpAt,
