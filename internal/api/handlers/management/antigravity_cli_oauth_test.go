@@ -330,3 +330,49 @@ func TestStartOAuthV8AntigravityCLIFailsWhenStillSignedOutAfterLogin(t *testing.
 	}
 	t.Fatal("timed out waiting for error status")
 }
+
+func TestStartOAuthV8AntigravityCLIRebindUpdatesAdoptedGrantHash(t *testing.T) {
+	email := "a@example.com"
+	stubAntigravityCLIHooks(t,
+		func(context.Context) (bool, string, error) { return true, email, nil },
+		func(context.Context) (antigravityCLILoginRunner, error) { return nil, errors.New("unexpected") },
+	)
+	h, r := newAntigravityCLITestHandler(t)
+
+	// Bind account A.
+	wA := httptest.NewRecorder()
+	r.ServeHTTP(wA, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=antigravity-cli", nil))
+	if wA.Code != http.StatusOK {
+		t.Fatalf("bind A status = %d, want 200; body=%s", wA.Code, wA.Body.String())
+	}
+	var respA map[string]any
+	_ = json.Unmarshal(wA.Body.Bytes(), &respA)
+	stateA := respA["state"].(string)
+	authA, _ := h.authManager.GetByID(antigravityCLICredentialFileName)
+	hashA := coreauth.AuthGrantFingerprint(authA)
+
+	// Rebind same credential to account B.
+	email = "b@example.com"
+	wB := httptest.NewRecorder()
+	r.ServeHTTP(wB, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=antigravity-cli", nil))
+	if wB.Code != http.StatusOK {
+		t.Fatalf("bind B status = %d, want 200; body=%s", wB.Code, wB.Body.String())
+	}
+	authB, _ := h.authManager.GetByID(antigravityCLICredentialFileName)
+	hashB := coreauth.AuthGrantFingerprint(authB)
+	if hashA == hashB {
+		t.Fatalf("expected distinct CLI grant hashes for A and B, both=%q", hashA)
+	}
+	if authB.AdoptedGrantHash != hashB {
+		t.Fatalf("AdoptedGrantHash = %q, want %q (not stale %q)", authB.AdoptedGrantHash, hashB, hashA)
+	}
+
+	// Polling A's prior completed session must not report adopted=true after B replaced it.
+	wStatusA := httptest.NewRecorder()
+	r.ServeHTTP(wStatusA, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/status?state="+stateA, nil))
+	var statusA map[string]any
+	_ = json.Unmarshal(wStatusA.Body.Bytes(), &statusA)
+	if adopted, _ := statusA["adopted"].(bool); adopted {
+		t.Fatalf("prior session A still reported adopted=true after rebind to B: %v", statusA)
+	}
+}

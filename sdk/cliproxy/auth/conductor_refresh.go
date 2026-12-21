@@ -652,6 +652,9 @@ func secretGrantChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
 	}
+	if (IsAntigravityCLIAuth(existing) || IsAntigravityCLIAuth(incoming)) && AuthGrantFingerprint(existing) != AuthGrantFingerprint(incoming) {
+		return true
+	}
 	if authAccessToken(existing) != authAccessToken(incoming) || authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
 		return true
 	}
