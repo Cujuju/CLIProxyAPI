@@ -326,6 +326,9 @@ func (h *Handler) usageWindowsPayloadForManager(now time.Time, manager *coreauth
 	}
 	byProvider := map[string][]*coreauth.Auth{}
 	for _, auth := range auths {
+		if coreauth.IsAntigravityCLIAuth(auth) {
+			continue
+		}
 		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 		byProvider[provider] = append(byProvider[provider], auth)
 	}
