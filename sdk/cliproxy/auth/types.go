@@ -683,6 +683,11 @@ func AuthGrantFingerprint(a *Auth) string {
 	if a == nil {
 		return ""
 	}
+	if IsAntigravityCLIAuth(a) {
+		email := strings.ToLower(strings.TrimSpace(authMetadataString(a, "email")))
+		sum := sha256.Sum256([]byte("antigravity-cli\x00" + strings.TrimSpace(a.ID) + "\x00" + email))
+		return hex.EncodeToString(sum[:])
+	}
 	accessToken := authOuterAccessToken(a)
 	if accessToken == "" {
 		accessToken = authAccessToken(a)

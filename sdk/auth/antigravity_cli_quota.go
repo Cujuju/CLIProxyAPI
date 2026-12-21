@@ -190,13 +190,14 @@ func FetchAntigravityCLIQuota(ctx context.Context) ([]AntigravityQuotaBucket, er
 }
 
 // FetchAntigravityCLIQuotaForAccount runs the official CLI's /usage command and,
-// when expectedEmail is non-empty and the CLI reports an email, rejects quota
-// from a different signed-in account.
+// when expectedEmail is non-empty, requires the CLI account email to match both
+// before and after the fetch.
 func FetchAntigravityCLIQuotaForAccount(ctx context.Context, expectedEmail string) ([]AntigravityQuotaBucket, error) {
 	resolved, err := lookPathAntigravityCLI()
 	if err != nil {
 		return nil, err
 	}
+	expectedEmail = strings.TrimSpace(expectedEmail)
 	// Check sign-in status first so an unsigned-in CLI or status failure fails
 	// immediately instead of blocking 30s waiting for interactive OAuth on `/usage`.
 	signedIn, email, errStatus := checkAntigravityCLIStatusWithBinary(ctx, resolved)
@@ -206,14 +207,18 @@ func FetchAntigravityCLIQuotaForAccount(ctx context.Context, expectedEmail strin
 	if errStatus != nil && !errors.Is(errStatus, errAntigravityCLIStatusUnsupported) {
 		return nil, errStatus
 	}
-	expectedEmail = strings.TrimSpace(expectedEmail)
-	if expectedEmail != "" && email != "" && !strings.EqualFold(expectedEmail, email) {
-		return nil, fmt.Errorf("%w: bound to %s, CLI signed in as %s", ErrAntigravityCLIAccountMismatch, expectedEmail, email)
+	if expectedEmail != "" {
+		if errStatus != nil || email == "" {
+			return nil, fmt.Errorf("%w: bound to %s, but CLI account identity could not be verified", ErrAntigravityCLIAccountMismatch, expectedEmail)
+		}
+		if !strings.EqualFold(expectedEmail, email) {
+			return nil, fmt.Errorf("%w: bound to %s, CLI signed in as %s", ErrAntigravityCLIAccountMismatch, expectedEmail, email)
+		}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
+	usageCtx, cancel := context.WithTimeout(ctx, antigravityCLIQuotaTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, resolved, antigravityCLIQuotaArgs...)
+	cmd := exec.CommandContext(usageCtx, resolved, antigravityCLIQuotaArgs...)
 	cmd.Env = antigravityCLIEnv(os.Environ())
 	backgroundAntigravityCLI(cmd)
 	var out bytes.Buffer
@@ -225,7 +230,20 @@ func FetchAntigravityCLIQuotaForAccount(ctx context.Context, expectedEmail strin
 	if err = cmd.Wait(); err != nil {
 		return nil, fmt.Errorf("antigravity cli usage failed: %w", err)
 	}
-	return ParseAntigravityCLIQuota(out.Bytes())
+	buckets, err := ParseAntigravityCLIQuota(out.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	if expectedEmail != "" {
+		postSignedIn, postEmail, errPost := checkAntigravityCLIStatusWithBinary(ctx, resolved)
+		if errPost != nil || !postSignedIn || postEmail == "" {
+			return nil, fmt.Errorf("%w: bound to %s, but CLI account identity changed or could not be verified after fetch", ErrAntigravityCLIAccountMismatch, expectedEmail)
+		}
+		if !strings.EqualFold(expectedEmail, postEmail) {
+			return nil, fmt.Errorf("%w: bound to %s, CLI signed in as %s after fetch", ErrAntigravityCLIAccountMismatch, expectedEmail, postEmail)
+		}
+	}
+	return buckets, nil
 }
 
 // AntigravityCLILoginSession drives `agy login --no-browser` so callers can show

@@ -623,6 +623,9 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
+	if coreauth.IsAntigravityCLIAuth(auth) {
+		return coreauth.AuthGrantFingerprint(auth)
+	}
 	var accessToken, refreshToken, accountID string
 	email := authEmail(auth)
 	switch storage := auth.Storage.(type) {
