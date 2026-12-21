@@ -568,7 +568,15 @@ when all are spent. The client key and cookies are stripped. A `401` from
 chatgpt.com is returned as `502`, and a client that disconnects first gets
 `499`. Other `/backend-api/*` paths answer `404`.
 
-## Claude Code connectivity check
+## Claude Code routing and connectivity
+
+Each enabled Claude OAuth login adds the models from Anthropic's
+[`GET /v1/models`](https://platform.claude.com/docs/en/api/models/list)
+to its static routes at startup and every three hours. An unregistered
+`claude-*` request also checks for new models, at most once per minute per
+login, then retries normal route resolution. Exclusions, aliases and prefixes
+still apply. Failed lookups keep that login's last complete list in memory.
+API-key model configuration is unchanged.
 
 `GET`/`HEAD /api/hello` answers `200 {"message":"hello"}` without a key, as
 api.anthropic.com does. Claude Code probes it at startup.

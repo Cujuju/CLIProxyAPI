@@ -22,6 +22,21 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
+func TestFetchOAuthModelsUsesVersionedAccountCatalog(t *testing.T) {
+	client := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.Host != "api.anthropic.com" || req.URL.Path != "/v1/models" || req.URL.Query().Get("after_id") != "cursor+id" {
+			t.Errorf("unexpected model request %s %s", req.Method, req.URL)
+		}
+		if req.Header.Get("Authorization") != "Bearer test" || req.Header.Get("Anthropic-Version") != "2023-06-01" || req.Header.Get("Anthropic-Beta") != usageBetaHeader {
+			t.Error("missing OAuth model headers")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}, nil
+	})}}
+	if _, err := client.FetchOAuthModels(t.Context(), "test", "cursor+id"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNewAnthropicHttpClientDoesNotSetRequestTimeout(t *testing.T) {
 	if got := NewAnthropicHttpClient(nil).Timeout; got != 0 {
 		t.Fatalf("HTTP client timeout = %s, want zero", got)

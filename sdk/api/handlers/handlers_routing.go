@@ -209,7 +209,7 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 	}
 	providers, model, errMsg := h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
 	if len(requestContexts) > 0 && h != nil && h.AuthManager != nil && errMsg != nil && errMsg.StatusCode == http.StatusBadRequest && len(RegisteredModelProviders(modelName, thinking.ParseSuffix(modelName).ModelName)) == 0 {
-		h.AuthManager.EnsureLazyAntigravityCatalog(requestContexts[0], modelName)
+		h.AuthManager.DiscoverMissingModel(requestContexts[0], modelName)
 		return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
 	}
 	return providers, model, errMsg

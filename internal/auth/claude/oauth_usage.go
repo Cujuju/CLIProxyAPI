@@ -34,6 +34,23 @@ func (e *UsageHTTPError) Error() string {
 	return fmt.Sprintf("Claude OAuth request failed with status %d", e.StatusCode)
 }
 
+// FetchOAuthModels reads one page of the signed-in account's Anthropic catalog.
+func (o *ClaudeAuth) FetchOAuthModels(ctx context.Context, accessToken, after string) ([]byte, error) {
+	// The maximum page size keeps discovery to one request for today's catalog.
+	const endpoint = "https://api.anthropic.com/v1/models?limit=1000"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if after != "" {
+		query := req.URL.Query()
+		query.Set("after_id", after)
+		req.URL.RawQuery = query.Encode()
+	}
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	return o.sendOAuthJSON(req, accessToken, "")
+}
+
 // FetchOAuthUsage returns the raw usage document, with its reset-credit block, for an OAuth access token.
 // userAgent must be a Claude Code one: Claude reports reset credits only to Claude Code ("surface").
 func (o *ClaudeAuth) FetchOAuthUsage(ctx context.Context, accessToken, userAgent string) (json.RawMessage, error) {
