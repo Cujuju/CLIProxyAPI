@@ -1,6 +1,10 @@
 package auth
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -74,5 +78,92 @@ func TestParseAntigravityCLIQuotaRejects(t *testing.T) {
 				t.Fatalf("parsed %+v, want error", buckets)
 			}
 		})
+	}
+}
+
+func TestExtractAntigravityCLILoginHelpers(t *testing.T) {
+	const authURL = "https://accounts.google.com/o/oauth2/auth?client_id=abc&state=Itjjv6gcy3F9Hsa93Q6F-g"
+	if got := extractAntigravityCLILoginURL("  " + authURL + "  "); got != authURL {
+		t.Fatalf("extractAntigravityCLILoginURL = %q, want %q", got, authURL)
+	}
+	if got := extractAntigravityCLILoginURL("Open this URL in a browser:"); got != "" {
+		t.Fatalf("extractAntigravityCLILoginURL(text) = %q, want empty", got)
+	}
+	if got := extractAntigravityCLIError("line 1\nError: login cancelled: no authorization code\n"); got != "login cancelled: no authorization code" {
+		t.Fatalf("extractAntigravityCLIError = %q", got)
+	}
+	if got := extractEmailFromText("Signed in as alice@example.com (Pro)"); got != "alice@example.com" {
+		t.Fatalf("extractEmailFromText = %q, want alice@example.com", got)
+	}
+	if !isAntigravityCLINotSignedInOutput("Error: not signed in; run 'agy login' to sign in") {
+		t.Fatal("expected not signed in output to match")
+	}
+}
+
+func TestStartAntigravityCLILoginWithMockBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script mock is unix-only")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-agy")
+	body := `#!/bin/sh
+echo "Open this URL in a browser to sign in with Google:"
+echo ""
+echo "  https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=cli-state-123"
+echo ""
+echo "Paste the authorization code (or full callback URL) and press Enter:"
+read code
+if [ "$code" = "good-code" ]; then
+  echo "Signed in!"
+  exit 0
+fi
+echo "Error: invalid authorization code" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	session, err := startAntigravityCLILoginWithBinary(t.Context(), script, nil)
+	if err != nil {
+		t.Fatalf("startAntigravityCLILoginWithBinary failed: %v", err)
+	}
+	defer session.Cancel()
+	if session.State() != "cli-state-123" {
+		t.Fatalf("State() = %q, want cli-state-123", session.State())
+	}
+	if !strings.Contains(session.URL(), "accounts.google.com") {
+		t.Fatalf("URL() = %q, want Google OAuth URL", session.URL())
+	}
+	if err := session.Submit("good-code"); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	if err := session.Wait(); err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+
+	// Verify failure path surfaces the CLI error message.
+	failSession, err := startAntigravityCLILoginWithBinary(t.Context(), script, nil)
+	if err != nil {
+		t.Fatalf("second start failed: %v", err)
+	}
+	defer failSession.Cancel()
+	if err := failSession.Submit("bad-code"); err != nil {
+		t.Fatalf("Submit bad-code failed: %v", err)
+	}
+	if err := failSession.Wait(); err == nil || !strings.Contains(err.Error(), "invalid authorization code") {
+		t.Fatalf("Wait error = %v, want invalid authorization code", err)
+	}
+
+	// Verify Cancel terminates cleanly.
+	cancelCtx, cancelFn := context.WithCancel(t.Context())
+	defer cancelFn()
+	cancelSession, err := startAntigravityCLILoginWithBinary(cancelCtx, script, nil)
+	if err != nil {
+		t.Fatalf("third start failed: %v", err)
+	}
+	cancelSession.Cancel()
+	if err := cancelSession.Wait(); err == nil {
+		t.Fatal("Wait after Cancel returned nil, want error")
 	}
 }

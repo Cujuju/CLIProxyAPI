@@ -72,22 +72,48 @@ func isAntigravityOAuthCredential(auth *coreauth.Auth) bool {
 		auth.AuthKind() == coreauth.AuthKindOAuth && strings.TrimSpace(auth.Attributes[coreauth.AttributeAPIKey]) == ""
 }
 
+func isAntigravityQuotaOnlyCredential(auth *coreauth.Auth) bool {
+	if auth == nil || isAntigravityAuthDisabled(auth) {
+		return false
+	}
+	return coreauth.IsAntigravityCLIAuth(auth) || isAntigravityOAuthCredential(auth)
+}
+
 // antigravityCLIQuotaCredential returns the single credential the CLI's quota describes.
+// An explicit CLI-mode credential (`auth_mode: "cli"`) takes precedence over legacy OAuth
+// credentials so a fresh install or mixed setup binds unambiguously to the CLI entry.
 func (s *Service) antigravityCLIQuotaCredential() (*coreauth.Auth, error) {
-	var found *coreauth.Auth
+	var foundCLI *coreauth.Auth
+	var foundOAuth *coreauth.Auth
+	oauthCount := 0
 	for _, auth := range s.coreManager.List() {
-		if !isAntigravityOAuthCredential(auth) {
+		if auth == nil || isAntigravityAuthDisabled(auth) {
 			continue
 		}
-		if found != nil {
-			return nil, errAntigravityCLIQuotaAmbiguous
+		if coreauth.IsAntigravityCLIAuth(auth) {
+			if foundCLI != nil {
+				return nil, errAntigravityCLIQuotaAmbiguous
+			}
+			foundCLI = auth
+			continue
 		}
-		found = auth
+		if isAntigravityOAuthCredential(auth) {
+			oauthCount++
+			if foundOAuth == nil {
+				foundOAuth = auth
+			}
+		}
 	}
-	if found == nil {
+	if foundCLI != nil {
+		return foundCLI, nil
+	}
+	if oauthCount > 1 {
+		return nil, errAntigravityCLIQuotaAmbiguous
+	}
+	if foundOAuth == nil {
 		return nil, errAntigravityCLIQuotaNoCredential
 	}
-	return found, nil
+	return foundOAuth, nil
 }
 
 // refreshAntigravityCLIQuota runs the CLI once and records its windows on the
@@ -111,7 +137,7 @@ func (s *Service) refreshAntigravityCLIQuota(ctx context.Context) (string, error
 		lookedUpAt := antigravityNowFunc()
 		_, err = s.coreManager.ObserveQuotaLookupWindows(ctx, auth.ID, antigravitySummaryWindows(buckets, requestedAt), lookedUpAt,
 			func(current *coreauth.Auth) (bool, error) {
-				if !isAntigravityOAuthCredential(current) {
+				if !isAntigravityQuotaOnlyCredential(current) {
 					return false, coreauth.ErrQuotaLookupCredentialChanged
 				}
 				return !lookedUpAt.Before(current.Quota.LookedUpAt), nil
@@ -171,7 +197,7 @@ func (s *Service) refreshAllAntigravityCLIQuota(ctx context.Context) map[string]
 		failures[id] = err
 	default:
 		for _, auth := range s.coreManager.List() {
-			if isAntigravityOAuthCredential(auth) {
+			if isAntigravityQuotaOnlyCredential(auth) {
 				failures[auth.ID] = err
 			}
 		}

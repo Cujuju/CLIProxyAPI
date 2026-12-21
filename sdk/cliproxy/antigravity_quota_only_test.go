@@ -327,3 +327,102 @@ func TestAntigravityQuotaOnlyRefreshSharesRunInFlight(t *testing.T) {
 		t.Fatalf("cli runs = %d, want 1: a refresh during a run must share it", cliCalls.Load())
 	}
 }
+
+func antigravityCLITestAuth(id string) *coreauth.Auth {
+	return &coreauth.Auth{
+		ID:       id,
+		Provider: "antigravity",
+		FileName: id,
+		Label:    "Antigravity CLI",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"type":                                "antigravity",
+			coreauth.AttributeAntigravityAuthMode: coreauth.AntigravityAuthModeCLI,
+			"label":                               "Antigravity CLI",
+		},
+	}
+}
+
+func TestAntigravityQuotaOnlyCLICredentialWorksWithoutOAuth(t *testing.T) {
+	var cliCalls atomic.Int32
+	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+		cliCalls.Add(1)
+		return cliBuckets(), nil
+	})
+	_, hits := googleTrap(t)
+	svc := &Service{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}
+	t.Cleanup(svc.WaitAntigravityProbes)
+	cliAuth, err := svc.coreManager.Register(t.Context(), antigravityCLITestAuth("antigravity-cli.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(cliAuth.ID) })
+
+	lookup := svc.NewAntigravityUsageLookup()
+	if !lookup.Eligible(cliAuth) {
+		t.Fatal("CLI credential must be eligible for usage lookup")
+	}
+	if lookup.NeedsAccessToken(cliAuth) {
+		t.Fatal("CLI credential must not require an OAuth access token")
+	}
+	if err := lookup.Refresh(t.Context(), cliAuth); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	current, _ := svc.coreManager.GetByID(cliAuth.ID)
+	if len(current.Quota.LookupWindows) != 2 {
+		t.Fatalf("LookupWindows = %d, want 2", len(current.Quota.LookupWindows))
+	}
+	if cliCalls.Load() != 1 || hits.Load() != 0 {
+		t.Fatalf("cliCalls = %d, hits = %d; want 1 and 0", cliCalls.Load(), hits.Load())
+	}
+}
+
+func TestAntigravityCLICredentialNeverRegistersModelsInDirectMode(t *testing.T) {
+	var cliCalls atomic.Int32
+	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+		cliCalls.Add(1)
+		return cliBuckets(), nil
+	})
+	_, hits := googleTrap(t)
+	svc := &Service{cfg: antigravityDirectAPI(&config.Config{}), coreManager: coreauth.NewManager(nil, nil, nil)}
+	t.Cleanup(svc.WaitAntigravityProbes)
+	cliAuth, err := svc.coreManager.Register(t.Context(), antigravityCLITestAuth("antigravity-cli.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(cliAuth.ID) })
+
+	svc.registerModelsForAuth(t.Context(), cliAuth)
+	if models := GlobalModelRegistry().GetModelsForClient(cliAuth.ID); len(models) != 0 {
+		t.Fatalf("CLI credential registered %d models in direct mode, want 0", len(models))
+	}
+	lookup := svc.NewAntigravityUsageLookup()
+	if !lookup.Eligible(cliAuth) || lookup.NeedsAccessToken(cliAuth) {
+		t.Fatal("CLI credential must stay CLI-backed even when direct-api is enabled")
+	}
+	if err := lookup.Refresh(t.Context(), cliAuth); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	if cliCalls.Load() != 1 || hits.Load() != 0 {
+		t.Fatalf("cliCalls = %d, hits = %d; want 1 and 0", cliCalls.Load(), hits.Load())
+	}
+}
+
+func TestAntigravityQuotaOnlyCLICredentialPreferredOverMultipleOAuth(t *testing.T) {
+	var cliCalls atomic.Int32
+	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+		cliCalls.Add(1)
+		return cliBuckets(), nil
+	})
+	svc := &Service{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}
+	_, _ = svc.coreManager.Register(t.Context(), antigravityTestAuth("oauth-a", "https://unused.invalid"))
+	_, _ = svc.coreManager.Register(t.Context(), antigravityTestAuth("oauth-b", "https://unused.invalid"))
+	cliAuth, _ := svc.coreManager.Register(t.Context(), antigravityCLITestAuth("antigravity-cli.json"))
+
+	if err := svc.NewAntigravityUsageLookup().Refresh(t.Context(), cliAuth); err != nil {
+		t.Fatalf("Refresh(cliAuth) failed: %v", err)
+	}
+	if cliCalls.Load() != 1 {
+		t.Fatalf("cliCalls = %d, want 1", cliCalls.Load())
+	}
+}

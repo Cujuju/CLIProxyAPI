@@ -465,7 +465,7 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, overr
 		return minDue, true
 	}
 
-	if auth.AuthKind() == AuthKindAPIKey {
+	if auth.AuthKind() == AuthKindAPIKey || IsAntigravityCLIAuth(auth) {
 		return time.Time{}, false
 	}
 

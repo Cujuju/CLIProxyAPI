@@ -56,6 +56,7 @@ type oauthSession struct {
 	ProxyURL        string
 	Metadata        map[string]any
 	SIWC            *siwcBindSession
+	AntigravityCLI  *antigravityCLILoginState
 	Target          *oauthRecoveryTarget
 	AuthID          string
 	SavedGrantHash  string
@@ -102,6 +103,9 @@ func (s *oauthSessionStore) purgeExpiredLocked(now time.Time) {
 		if (session.Completed || (!session.Committing && !session.SIWCCommitting)) && !session.ExpiresAt.IsZero() && now.After(session.ExpiresAt) {
 			if session.SIWC != nil {
 				session.SIWC.cancel()
+			}
+			if session.AntigravityCLI != nil {
+				session.AntigravityCLI.cancel()
 			}
 			delete(s.sessions, state)
 		}
@@ -464,6 +468,9 @@ func (s *oauthSessionStore) Cancel(state string) bool {
 		session.SIWC.cancel()
 		session.SIWC.pkce = nil
 	}
+	if session.AntigravityCLI != nil {
+		session.AntigravityCLI.cancel()
+	}
 	delete(s.sessions, state)
 	return true
 }
@@ -650,6 +657,8 @@ func NormalizeOAuthProvider(provider string) (string, error) {
 		return "codex", nil
 	case "antigravity", "anti-gravity":
 		return "antigravity", nil
+	case "antigravity-cli":
+		return "antigravity-cli", nil
 	case "xai", "x-ai", "x.ai", "grok":
 		return "xai", nil
 	case "devin", "cognition":

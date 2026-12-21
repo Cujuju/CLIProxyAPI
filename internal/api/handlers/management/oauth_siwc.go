@@ -375,6 +375,10 @@ func (h *Handler) handleOAuthCallbackV8(c *gin.Context, req siwcCallbackRequest)
 		}
 	}
 	session, ok := oauthSessions.Get(state)
+	if ok && session.AntigravityCLI != nil {
+		h.handleAntigravityCLICallback(c, state, session.AntigravityCLI, req)
+		return
+	}
 	if !ok || session.SIWC == nil {
 		h.handleOAuthCallback(c, req.oauthCallbackRequest)
 		return

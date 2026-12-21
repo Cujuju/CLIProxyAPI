@@ -172,13 +172,14 @@ func (s *Service) NewAntigravityUsageLookup() *AntigravityUsageLookup {
 	return &AntigravityUsageLookup{service: s}
 }
 
-// Eligible reports whether auth is an enabled Antigravity OAuth credential.
-// Direct mode also needs its access token; quota-only mode reads the CLI's own login.
+// Eligible reports whether auth is an enabled Antigravity credential supported by
+// quota lookup. Direct mode requires an OAuth access token for OAuth credentials;
+// CLI-mode credentials and quota-only mode read the CLI's own login.
 func (l *AntigravityUsageLookup) Eligible(auth *coreauth.Auth) bool {
-	if l == nil || l.service == nil || l.service.antigravityHomeEnabled() || !isAntigravityOAuthCredential(auth) {
+	if l == nil || l.service == nil || l.service.antigravityHomeEnabled() || !isAntigravityQuotaOnlyCredential(auth) {
 		return false
 	}
-	if !l.service.antigravityDirectAPIEnabled() {
+	if coreauth.IsAntigravityCLIAuth(auth) || !l.service.antigravityDirectAPIEnabled() {
 		return true
 	}
 	accessToken, _ := auth.Metadata["access_token"].(string)
@@ -186,8 +187,11 @@ func (l *AntigravityUsageLookup) Eligible(auth *coreauth.Auth) bool {
 }
 
 // NeedsAccessToken reports whether a lookup uses the credential's access token.
-// Quota-only mode reads the CLI's own login, so it never renews the token.
-func (l *AntigravityUsageLookup) NeedsAccessToken(*coreauth.Auth) bool {
+// CLI-mode credentials and quota-only mode read the CLI's own login, so they never renew the token.
+func (l *AntigravityUsageLookup) NeedsAccessToken(auth *coreauth.Auth) bool {
+	if coreauth.IsAntigravityCLIAuth(auth) {
+		return false
+	}
 	return l != nil && l.service != nil && l.service.antigravityDirectAPIEnabled()
 }
 
@@ -199,7 +203,7 @@ func (l *AntigravityUsageLookup) Refresh(ctx context.Context, auth *coreauth.Aut
 	if l.service.coreManager == nil {
 		return errors.New("antigravity usage lookup requires a credential manager")
 	}
-	if !l.service.antigravityDirectAPIEnabled() {
+	if coreauth.IsAntigravityCLIAuth(auth) || !l.service.antigravityDirectAPIEnabled() {
 		id, err := l.service.refreshAntigravityCLIQuota(ctx)
 		if err == nil && id != auth.ID {
 			return errAntigravityCLIQuotaAmbiguous
