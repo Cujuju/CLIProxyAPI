@@ -2,9 +2,12 @@ package management
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +115,35 @@ func (h *Handler) existingAntigravityCLICredential() *coreauth.Auth {
 	return nil
 }
 
+func (h *Handler) antigravityCLIConflictingNonCLICredential() error {
+	if h == nil {
+		return nil
+	}
+	if h.authManager != nil {
+		if existing, ok := h.authManager.GetByID(antigravityCLICredentialFileName); ok && existing != nil && !coreauth.IsAntigravityCLIAuth(existing) {
+			return fmt.Errorf("%s already exists as a non-CLI credential; remove or rename it before binding Antigravity (CLI)", antigravityCLICredentialFileName)
+		}
+	}
+	if authDir := strings.TrimSpace(h.currentHandlerAuthDir()); authDir != "" {
+		path := filepath.Join(authDir, antigravityCLICredentialFileName)
+		raw, errRead := os.ReadFile(path)
+		if errRead == nil {
+			var meta map[string]any
+			if json.Unmarshal(raw, &meta) != nil {
+				return fmt.Errorf("%s already exists and is not a CLI credential; remove or rename it before binding Antigravity (CLI)", antigravityCLICredentialFileName)
+			}
+			provider, _ := meta["type"].(string)
+			mode, _ := meta[coreauth.AttributeAntigravityAuthMode].(string)
+			if !strings.EqualFold(strings.TrimSpace(provider), "antigravity") || !strings.EqualFold(strings.TrimSpace(mode), coreauth.AntigravityAuthModeCLI) {
+				return fmt.Errorf("%s already exists as a non-CLI credential; remove or rename it before binding Antigravity (CLI)", antigravityCLICredentialFileName)
+			}
+		} else if !errors.Is(errRead, os.ErrNotExist) {
+			return fmt.Errorf("failed to inspect %s: %w", antigravityCLICredentialFileName, errRead)
+		}
+	}
+	return nil
+}
+
 func buildAntigravityCLIRecord(email string, existing *coreauth.Auth) *coreauth.Auth {
 	fileName := antigravityCLICredentialFileName
 	id := antigravityCLICredentialFileName
@@ -136,8 +168,9 @@ func buildAntigravityCLIRecord(email string, existing *coreauth.Auth) *coreauth.
 	if email != "" {
 		meta["email"] = email
 		attrs["email"] = email
-	} else if prevEmail, _ := meta["email"].(string); strings.TrimSpace(prevEmail) != "" {
-		email = strings.TrimSpace(prevEmail)
+	} else {
+		delete(meta, "email")
+		delete(attrs, "email")
 	}
 	meta["type"] = "antigravity"
 	meta[coreauth.AttributeAntigravityAuthMode] = coreauth.AntigravityAuthModeCLI
@@ -179,6 +212,14 @@ func (h *Handler) requestAntigravityCLIToken(c *gin.Context) {
 	ctx := PopulateAuthContext(context.Background(), c)
 	_, hasTarget := oauthSessionTargetFromContext(c)
 
+	existingCLI := h.existingAntigravityCLICredential()
+	if existingCLI == nil {
+		if errConflict := h.antigravityCLIConflictingNonCLICredential(); errConflict != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": errConflict.Error()})
+			return
+		}
+	}
+
 	// For a new Add Account flow, if `agy` is already signed in, bind the CLI
 	// quota credential immediately without forcing a redundant login.
 	if !hasTarget {
@@ -188,7 +229,7 @@ func (h *Handler) requestAntigravityCLIToken(c *gin.Context) {
 			return
 		}
 		if errStatus == nil && signedIn {
-			record := buildAntigravityCLIRecord(email, h.existingAntigravityCLICredential())
+			record := buildAntigravityCLIRecord(email, existingCLI)
 			savedPath, errSave := h.saveTokenRecord(ctx, record)
 			if errSave != nil && strings.TrimSpace(savedPath) == "" {
 				log.WithError(errSave).Error("failed to save Antigravity CLI credential")
@@ -266,8 +307,23 @@ func (h *Handler) requestAntigravityCLIToken(c *gin.Context) {
 			SetOAuthSessionError(state, errWait.Error())
 			return
 		}
-		_, email, _ := checkAntigravityCLIStatus(context.Background())
-		record := buildAntigravityCLIRecord(email, h.existingAntigravityCLICredential())
+		signedIn, email, errStatus := checkAntigravityCLIStatus(context.Background())
+		if errStatus != nil {
+			SetOAuthSessionError(state, fmt.Sprintf("Antigravity CLI sign-in could not be verified: %v", errStatus))
+			return
+		}
+		if !signedIn {
+			SetOAuthSessionError(state, "Antigravity CLI is not signed in after login")
+			return
+		}
+		existing := h.existingAntigravityCLICredential()
+		if existing == nil {
+			if errConflict := h.antigravityCLIConflictingNonCLICredential(); errConflict != nil {
+				SetOAuthSessionError(state, errConflict.Error())
+				return
+			}
+		}
+		record := buildAntigravityCLIRecord(email, existing)
 		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, antigravityCLIProvider, "", record, "Failed to save Antigravity CLI credential", true)
 		if okSaved {
 			fmt.Printf("Antigravity CLI authentication successful! Credential saved to %s\n", savedPath)

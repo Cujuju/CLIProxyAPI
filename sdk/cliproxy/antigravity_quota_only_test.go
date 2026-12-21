@@ -426,3 +426,72 @@ func TestAntigravityQuotaOnlyCLICredentialPreferredOverMultipleOAuth(t *testing.
 		t.Fatalf("cliCalls = %d, want 1", cliCalls.Load())
 	}
 }
+
+func TestAntigravityCLICredentialIsolatedFromDirectRefreshAndVerify(t *testing.T) {
+	svc := &Service{cfg: antigravityDirectAPI(&config.Config{}), coreManager: coreauth.NewManager(nil, nil, nil)}
+	cliAuth, err := svc.coreManager.Register(t.Context(), antigravityCLITestAuth("antigravity-cli.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.isLazyAntigravityCatalogAuthEligible(t.Context(), cliAuth, "gemini-3-pro", time.Now()) {
+		t.Fatal("CLI credential must not be eligible for lazy catalog discovery")
+	}
+	if _, errRefresh := svc.coreManager.ForceRefreshAuth(t.Context(), cliAuth.ID); errRefresh == nil {
+		t.Fatal("ForceRefreshAuth must reject CLI credentials")
+	}
+	if _, errVerify := svc.coreManager.VerifyInference(t.Context(), cliAuth.ID, "gemini-3-pro"); errVerify == nil {
+		t.Fatal("VerifyInference must reject CLI credentials")
+	}
+}
+
+func TestAntigravityQuotaOnlyFencesInFlightRebind(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+		close(entered)
+		<-release
+		return cliBuckets(), nil
+	})
+	svc := &Service{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}
+	cliA := antigravityCLITestAuth("antigravity-cli.json")
+	cliA.Metadata["email"] = "a@example.com"
+	auth, err := svc.coreManager.Register(t.Context(), cliA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- svc.NewAntigravityUsageLookup().Refresh(t.Context(), auth) }()
+	<-entered
+
+	// Rebind the same ID to account B while account A's CLI fetch is in flight.
+	cliB := antigravityCLITestAuth("antigravity-cli.json")
+	cliB.Metadata["email"] = "b@example.com"
+	if _, errUpdate := svc.coreManager.Update(t.Context(), cliB); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	close(release)
+
+	if errRefresh := <-errCh; !errors.Is(errRefresh, coreauth.ErrQuotaLookupCredentialChanged) {
+		t.Fatalf("Refresh error = %v, want ErrQuotaLookupCredentialChanged", errRefresh)
+	}
+	current, _ := svc.coreManager.GetByID("antigravity-cli.json")
+	if len(current.Quota.LookupWindows) != 0 {
+		t.Fatalf("account B received %d windows from account A's in-flight fetch", len(current.Quota.LookupWindows))
+	}
+}
+
+func TestAntigravityDirectModeStillSchedulesCLIBackgroundRefresh(t *testing.T) {
+	var cliCalls atomic.Int32
+	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+		cliCalls.Add(1)
+		return cliBuckets(), nil
+	})
+	svc := &Service{cfg: antigravityDirectAPI(&config.Config{}), coreManager: coreauth.NewManager(nil, nil, nil)}
+	if _, err := svc.coreManager.Register(t.Context(), antigravityCLITestAuth("antigravity-cli.json")); err != nil {
+		t.Fatal(err)
+	}
+	svc.refreshAntigravityModels(t.Context())
+	if cliCalls.Load() != 1 {
+		t.Fatalf("cliCalls in direct mode = %d, want 1", cliCalls.Load())
+	}
+}

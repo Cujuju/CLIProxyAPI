@@ -166,4 +166,20 @@ exit 1
 	if err := cancelSession.Wait(); err == nil {
 		t.Fatal("Wait after Cancel returned nil, want error")
 	}
+
+	// Regression test (Finding 1): cancelling the startup HTTP request context after
+	// the URL is returned must NOT kill the running `agy login --no-browser` process.
+	reqCtx, reqCancel := context.WithCancel(t.Context())
+	surviving, err := startAntigravityCLILoginWithBinary(reqCtx, script, nil)
+	if err != nil {
+		t.Fatalf("fourth start failed: %v", err)
+	}
+	defer surviving.Cancel()
+	reqCancel()
+	if err := surviving.Submit("good-code"); err != nil {
+		t.Fatalf("Submit after request ctx cancel failed: %v", err)
+	}
+	if err := surviving.Wait(); err != nil {
+		t.Fatalf("Wait after request ctx cancel failed: %v", err)
+	}
 }

@@ -2055,6 +2055,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 
 	m.mu.RLock()
 	auth := m.auths[id].Clone()
+	if IsAntigravityCLIAuth(auth) {
+		m.mu.RUnlock()
+		return nil, errors.New("antigravity cli credential does not use OAuth token refresh")
+	}
 	pendingJob := m.refreshJobs[id]
 	isJobPending := auth != nil && pendingJob != nil && auth.NextRefreshAfter.Equal(pendingJob.pendingUntil)
 	var exec ProviderExecutor

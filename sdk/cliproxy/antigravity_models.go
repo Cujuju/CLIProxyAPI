@@ -243,7 +243,7 @@ func isAntigravityTokenTerminallySuppressed(auth *coreauth.Auth) bool {
 }
 
 func shouldSkipAntigravityModelProbe(auth *coreauth.Auth, now time.Time) bool {
-	if auth == nil || isAntigravityAuthDisabled(auth) {
+	if auth == nil || isAntigravityAuthDisabled(auth) || coreauth.IsAntigravityCLIAuth(auth) {
 		return true
 	}
 	if coreauth.HasUnauthorizedAuthFailure(auth) || coreauth.HasAntigravityTOSViolation(auth) {
@@ -3664,6 +3664,9 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		s.refreshAntigravityCLIQuotaIfDue(ctx)
 		return
 	}
+	if s.hasEnabledAntigravityCLICredential() {
+		s.refreshAntigravityCLIQuotaIfDue(ctx)
+	}
 	// A version change also invalidates connected probes. Cancel them before
 	// queuing successors so a stalled old request cannot hold its account worker.
 	s.cancelStaleAntigravityProbes("")
@@ -3732,6 +3735,11 @@ func (s *Service) nextAntigravityModelRefreshDelay() time.Duration {
 	}
 	if !s.antigravityDirectAPIEnabled() {
 		return s.nextAntigravityCLIQuotaDelay()
+	}
+	if s.hasEnabledAntigravityCLICredential() {
+		if cliDeadline := now.Add(s.nextAntigravityCLIQuotaDelay()); cliDeadline.Before(next) {
+			next = cliDeadline
+		}
 	}
 	usage := s.NewAntigravityUsageLookup()
 	for _, auth := range s.coreManager.List() {

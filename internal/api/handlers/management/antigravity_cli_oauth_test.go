@@ -264,3 +264,69 @@ func TestStartOAuthV8AntigravityCLICancelAndDirectRefusal(t *testing.T) {
 		t.Fatal("expected CancelAuthSession to cancel the running CLI login process")
 	}
 }
+
+func TestStartOAuthV8AntigravityCLIRefusesOverwritingNonCLICredential(t *testing.T) {
+	stubAntigravityCLIHooks(t,
+		func(context.Context) (bool, string, error) { return true, "cli@example.com", nil },
+		func(context.Context) (antigravityCLILoginRunner, error) { return nil, errors.New("unexpected") },
+	)
+	h, r := newAntigravityCLITestHandler(t)
+	_, err := h.authManager.Register(t.Context(), &coreauth.Auth{
+		ID:       antigravityCLICredentialFileName,
+		Provider: "antigravity",
+		FileName: antigravityCLICredentialFileName,
+		Metadata: map[string]any{"type": "antigravity", "refresh_token": "keep-me"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=antigravity-cli", nil))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body=%s", w.Code, w.Body.String())
+	}
+	existing, _ := h.authManager.GetByID(antigravityCLICredentialFileName)
+	if existing.Metadata["refresh_token"] != "keep-me" {
+		t.Fatal("existing non-CLI credential was modified")
+	}
+}
+
+func TestStartOAuthV8AntigravityCLIFailsWhenStillSignedOutAfterLogin(t *testing.T) {
+	runner := newFakeAntigravityCLIRunner("https://accounts.google.com/o/oauth2/auth?state=agy-cli-unsigned-1", "agy-cli-unsigned-1")
+	stubAntigravityCLIHooks(t,
+		func(context.Context) (bool, string, error) { return false, "", nil },
+		func(context.Context) (antigravityCLILoginRunner, error) { return runner, nil },
+	)
+	_, r := newAntigravityCLITestHandler(t)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=antigravity-cli", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("start status = %d, want 200", w.Code)
+	}
+	cbBody, _ := json.Marshal(map[string]string{"state": "agy-cli-unsigned-1", "code": "code-1"})
+	wCB := httptest.NewRecorder()
+	reqCB := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/callback", bytes.NewReader(cbBody))
+	reqCB.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wCB, reqCB)
+	if wCB.Code != http.StatusOK {
+		t.Fatalf("callback status = %d, want 200", wCB.Code)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		wStatus := httptest.NewRecorder()
+		r.ServeHTTP(wStatus, httptest.NewRequest(http.MethodGet, "/v8/management/oauth/status?state=agy-cli-unsigned-1", nil))
+		var statusResp map[string]any
+		_ = json.Unmarshal(wStatus.Body.Bytes(), &statusResp)
+		if statusResp["status"] == "error" {
+			return
+		}
+		if statusResp["status"] == "ok" {
+			t.Fatalf("oauth status reported ok while still signed out: %v", statusResp)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for error status")
+}

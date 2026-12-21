@@ -28,6 +28,8 @@ const (
 	antigravityCLIStatusTimeout = 10 * time.Second
 	// antigravityCLILoginURLTimeout bounds waiting for `agy login --no-browser` to print its auth URL.
 	antigravityCLILoginURLTimeout = 15 * time.Second
+	// antigravityCLILoginSessionTimeout bounds the lifetime of a headless `agy login --no-browser` process.
+	antigravityCLILoginSessionTimeout = 30 * time.Minute
 	// antigravityCLILoginMaxOutput caps buffered stdout/stderr from `agy login --no-browser`.
 	antigravityCLILoginMaxOutput = 16 * 1024
 	antigravityCLIStatusOK       = "SUCCESS"
@@ -39,6 +41,8 @@ var (
 	ErrAntigravityCLINotFound = errors.New("antigravity cli (agy) not found on PATH")
 	// ErrAntigravityCLINotSignedIn is returned when `agy` is installed but not signed in.
 	ErrAntigravityCLINotSignedIn = errors.New("antigravity cli is not signed in; run 'agy login' or add Antigravity (CLI)")
+	// errAntigravityCLIStatusUnsupported marks older `agy` binaries that lack `login --status`.
+	errAntigravityCLIStatusUnsupported = errors.New("antigravity cli login --status unsupported")
 )
 
 // antigravityCLIQuotaArgs asks the CLI for its slash-command usage report as JSON.
@@ -100,6 +104,9 @@ func checkAntigravityCLIStatusWithBinary(ctx context.Context, resolved string) (
 	if isAntigravityCLINotSignedInOutput(text) {
 		return false, "", nil
 	}
+	if isAntigravityCLIUnsupportedStatusOutput(text) {
+		return false, "", errAntigravityCLIStatusUnsupported
+	}
 	return false, "", fmt.Errorf("antigravity cli status failed: %w", err)
 }
 
@@ -159,13 +166,13 @@ func FetchAntigravityCLIQuota(ctx context.Context) ([]AntigravityQuotaBucket, er
 	if err != nil {
 		return nil, err
 	}
-	// Check sign-in status first so an unsigned-in CLI fails immediately instead
-	// of blocking 30s waiting for interactive OAuth on `/usage`.
+	// Check sign-in status first so an unsigned-in CLI or status failure fails
+	// immediately instead of blocking 30s waiting for interactive OAuth on `/usage`.
 	signedIn, _, errStatus := checkAntigravityCLIStatusWithBinary(ctx, resolved)
 	if errStatus == nil && !signedIn {
 		return nil, ErrAntigravityCLINotSignedIn
 	}
-	if errStatus != nil && !isAntigravityCLIUnsupportedStatusOutput(errStatus.Error()) && ctx.Err() != nil {
+	if errStatus != nil && !errors.Is(errStatus, errAntigravityCLIStatusUnsupported) {
 		return nil, errStatus
 	}
 
@@ -214,7 +221,9 @@ func StartAntigravityCLILogin(ctx context.Context) (*AntigravityCLILoginSession,
 }
 
 func startAntigravityCLILoginWithBinary(ctx context.Context, resolved string, args []string) (*AntigravityCLILoginSession, error) {
-	procCtx, cancel := context.WithCancel(ctx)
+	// Decouple child lifetime from the HTTP request context so returning the
+	// auth URL does not kill `agy login --no-browser` before the user pastes the code.
+	procCtx, cancel := context.WithTimeout(context.Background(), antigravityCLILoginSessionTimeout)
 	cmd := exec.CommandContext(procCtx, resolved, args...)
 	cmd.Env = antigravityCLIEnv(os.Environ())
 	backgroundAntigravityCLI(cmd)

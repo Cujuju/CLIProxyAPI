@@ -48,6 +48,9 @@ type antigravityCLIQuotaResult struct {
 	finishedAt time.Time
 	shareable  bool // false when the runner's own context ended the run
 	id         string
+	version    uint64
+	epoch      uint64
+	email      string
 	err        error
 }
 
@@ -116,20 +119,44 @@ func (s *Service) antigravityCLIQuotaCredential() (*coreauth.Auth, error) {
 	return foundOAuth, nil
 }
 
+func (s *Service) hasEnabledAntigravityCLICredential() bool {
+	if s == nil || s.coreManager == nil {
+		return false
+	}
+	for _, auth := range s.coreManager.List() {
+		if auth != nil && !isAntigravityAuthDisabled(auth) && coreauth.IsAntigravityCLIAuth(auth) {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityCLIQuotaEmail(auth *coreauth.Auth) string {
+	if auth == nil || auth.Metadata == nil {
+		return ""
+	}
+	email, _ := auth.Metadata["email"].(string)
+	return strings.TrimSpace(email)
+}
+
 // refreshAntigravityCLIQuota runs the CLI once and records its windows on the
 // single eligible credential. It returns that credential's ID when one was bound.
 // A caller that waited on a run in flight shares its result instead of running
-// the CLI again, so a refresh never waits for two runs.
+// the CLI again, provided the target credential did not change.
 func (s *Service) refreshAntigravityCLIQuota(ctx context.Context) (string, error) {
 	calledAt := antigravityNowFunc()
 	antigravityCLIQuota.run.Lock()
 	defer antigravityCLIQuota.run.Unlock()
-	if last := antigravityCLIQuota.last; last.shareable && last.finishedAt.After(calledAt) {
-		return last.id, last.err
-	}
 	auth, err := s.antigravityCLIQuotaCredential()
 	if err != nil {
 		return "", err
+	}
+	targetVersion := auth.CredentialVersion
+	targetEpoch := auth.RegistrationEpoch
+	targetEmail := antigravityCLIQuotaEmail(auth)
+	if last := antigravityCLIQuota.last; last.shareable && last.finishedAt.After(calledAt) &&
+		last.id == auth.ID && last.version == targetVersion && last.epoch == targetEpoch && last.email == targetEmail {
+		return last.id, last.err
 	}
 	requestedAt := antigravityNowFunc()
 	buckets, err := antigravityCLIQuotaFetcher(ctx)
@@ -137,14 +164,25 @@ func (s *Service) refreshAntigravityCLIQuota(ctx context.Context) (string, error
 		lookedUpAt := antigravityNowFunc()
 		_, err = s.coreManager.ObserveQuotaLookupWindows(ctx, auth.ID, antigravitySummaryWindows(buckets, requestedAt), lookedUpAt,
 			func(current *coreauth.Auth) (bool, error) {
-				if !isAntigravityQuotaOnlyCredential(current) {
+				if !isAntigravityQuotaOnlyCredential(current) ||
+					current.CredentialVersion != targetVersion ||
+					current.RegistrationEpoch != targetEpoch ||
+					antigravityCLIQuotaEmail(current) != targetEmail {
 					return false, coreauth.ErrQuotaLookupCredentialChanged
 				}
 				return !lookedUpAt.Before(current.Quota.LookedUpAt), nil
 			})
 	}
 	finishedAt := antigravityNowFunc()
-	antigravityCLIQuota.last = antigravityCLIQuotaResult{finishedAt: finishedAt, shareable: ctx.Err() == nil, id: auth.ID, err: err}
+	antigravityCLIQuota.last = antigravityCLIQuotaResult{
+		finishedAt: finishedAt,
+		shareable:  ctx.Err() == nil,
+		id:         auth.ID,
+		version:    targetVersion,
+		epoch:      targetEpoch,
+		email:      targetEmail,
+		err:        err,
+	}
 	antigravityCLIQuota.finish(finishedAt, err == nil)
 	return auth.ID, err
 }
