@@ -2,8 +2,6 @@ package management
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -60,6 +58,7 @@ type claudeOAuthService interface {
 	GenerateAuthURL(state string, pkceCodes *claude.PKCECodes) (string, string, error)
 	ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes) (*claude.ClaudeAuthBundle, error)
 	CreateTokenStorage(bundle *claude.ClaudeAuthBundle) *claude.ClaudeTokenStorage
+	SetRedirectURI(uri string)
 }
 
 type kimiOAuthService interface {
@@ -133,8 +132,13 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	cfg := h.oauthConfigWithProxy(sessionProxyURL)
 	// Initialize Claude auth service
 	anthropicAuth := newClaudeOAuthService(cfg, sessionProxyURL)
+	// Code mode: Anthropic's hosted page shows code#state for POST /oauth/callback; no loopback listener.
+	manualCode := oauthRequestedMode(c) == oauthModeCode
+	if manualCode {
+		anthropicAuth.SetRedirectURI(claude.ManualRedirectURI)
+	}
 
-	// Generate authorization URL (then override redirect_uri to reuse server port)
+	// Generate authorization URL
 	authURL, state, err := anthropicAuth.GenerateAuthURL(state, pkceCodes)
 	if err != nil {
 		log.Errorf("Failed to generate authorization URL: %v", err)
@@ -144,9 +148,12 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 
 	RegisterOAuthSessionWithProxy(state, "anthropic", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
+	if manualCode {
+		respPayload["flow"] = oauthModeCode
+	}
 	bindOAuthSessionTarget(c, state, respPayload)
 
-	isWebUI := isWebUIRequest(c)
+	isWebUI := isWebUIRequest(c) && !manualCode
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/anthropic/callback")
@@ -273,6 +280,10 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 }
 
 func (h *Handler) RequestCodexToken(c *gin.Context) {
+	if oauthRequestedMode(c) == oauthModeDevice {
+		h.requestCodexDeviceToken(c)
+		return
+	}
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -381,44 +392,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			return
 		}
 
-		// Extract additional info for filename generation
-		claims, _ := codex.ParseJWTToken(bundle.TokenData.IDToken)
-		planType := ""
-		if bundle != nil && strings.TrimSpace(bundle.TokenData.PlanType) != "" {
-			planType = strings.TrimSpace(bundle.TokenData.PlanType)
-		}
-		hashAccountID := ""
-		if claims != nil {
-			if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
-				planType = pt
-			}
-			if accountID := claims.GetAccountID(); accountID != "" {
-				digest := sha256.Sum256([]byte(accountID))
-				hashAccountID = hex.EncodeToString(digest[:])[:8]
-			}
-		}
-		if planType == "" {
-			planType = codex.DefaultPlanType
-		}
-
-		// Create token storage and persist
-		tokenStorage := openaiAuth.CreateTokenStorage(bundle)
-		tokenStorage.PlanType = planType
-		fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
-		record := &coreauth.Auth{
-			ID:       fileName,
-			Provider: "codex",
-			FileName: fileName,
-			Storage:  tokenStorage,
-			Metadata: map[string]any{
-				"email":      tokenStorage.Email,
-				"account_id": tokenStorage.AccountID,
-				"plan_type":  planType,
-			},
-			Attributes: map[string]string{
-				"plan_type": planType,
-			},
-		}
+		record := buildCodexOAuthRecord(openaiAuth.CreateTokenStorage(bundle), bundle)
 		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "codex", sessionProxyURL, record, "Failed to save authentication tokens", true)
 		if !okSaved {
 			return

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -1031,5 +1032,48 @@ func TestRefreshTokens_AccountOnHoldExposesStatusAndCode(t *testing.T) {
 				t.Fatalf("ErrorCode() = %q, want %q", gotCode, tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestManualRedirectURIAppliesToAuthorizeAndExchange(t *testing.T) {
+	var tokenBody []byte
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case TokenURL:
+			tokenBody, _ = io.ReadAll(req.Body)
+			return jsonResponse(req, `{"access_token":"access","refresh_token":"refresh","expires_in":28800}`), nil
+		case ProfileURL:
+			return jsonResponse(req, `{"account":{"uuid":"a","email":"user@example.com"},"organization":{"uuid":"o"}}`), nil
+		default:
+			return jsonResponse(req, `{"roles":[]}`), nil
+		}
+	})}}
+	auth.SetRedirectURI(ManualRedirectURI)
+
+	authURL, _, errURL := auth.GenerateAuthURL("state", &PKCECodes{CodeChallenge: "challenge"})
+	if errURL != nil {
+		t.Fatal(errURL)
+	}
+	parsed, _ := url.Parse(authURL)
+	if got := parsed.Query().Get("redirect_uri"); got != ManualRedirectURI {
+		t.Fatalf("authorize redirect_uri = %q, want %q", got, ManualRedirectURI)
+	}
+	if got := parsed.Query().Get("code"); got != "true" {
+		t.Fatalf("authorize code = %q, want true so Anthropic shows the code", got)
+	}
+
+	if _, errExchange := auth.ExchangeCodeForTokens(t.Context(), "pasted-code#pasted-state", "state", &PKCECodes{CodeVerifier: "verifier"}); errExchange != nil {
+		t.Fatal(errExchange)
+	}
+	want := `{"grant_type":"authorization_code","code":"pasted-code","redirect_uri":"` + ManualRedirectURI + `","client_id":"` + ClientID + `","code_verifier":"verifier","state":"pasted-state"}`
+	if got := string(tokenBody); got != want {
+		t.Fatalf("exchange body = %q, want %q", got, want)
+	}
+
+	auth.SetRedirectURI("")
+	authURL, _, _ = auth.GenerateAuthURL("state", &PKCECodes{CodeChallenge: "challenge"})
+	parsed, _ = url.Parse(authURL)
+	if got := parsed.Query().Get("redirect_uri"); got != RedirectURI {
+		t.Fatalf("reset redirect_uri = %q, want loopback %q", got, RedirectURI)
 	}
 }

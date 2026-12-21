@@ -143,6 +143,8 @@ func (s *targetedTestClaudeOAuthService) ExchangeCodeForTokens(_ context.Context
 	}, nil
 }
 
+func (s *targetedTestClaudeOAuthService) SetRedirectURI(string) {}
+
 func (s *targetedTestClaudeOAuthService) CreateTokenStorage(bundle *claude.ClaudeAuthBundle) *claude.ClaudeTokenStorage {
 	return &claude.ClaudeTokenStorage{
 		AccessToken:      bundle.TokenData.AccessToken,
