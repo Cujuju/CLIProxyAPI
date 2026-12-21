@@ -76,8 +76,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	if compatDetected {
 		provider = "openai-compatibility"
 	}
-	if provider == "antigravity" && !cfg.AntigravityDirectAPIEnabled() {
-		// Quota-only: the credential stays listed but serves no models, so nothing routes or probes.
+	if provider == "antigravity" && (!cfg.AntigravityDirectAPIEnabled() || coreauth.IsAntigravityCLIAuth(a)) {
+		// Quota-only or CLI-backed: the credential stays listed but serves no models, so nothing routes or probes.
 		return s.unregisterModelsForAuthFenced(a, fence)
 	}
 	excluded := oauthExcludedModelsForConfig(cfg, provider, authKind)

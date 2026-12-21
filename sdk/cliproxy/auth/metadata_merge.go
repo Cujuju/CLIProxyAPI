@@ -43,6 +43,10 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
+			if IsAntigravityCLIAuth(target) && strings.EqualFold(strings.TrimSpace(k), "email") {
+				// CLI account email reflects the current `agy` login, not operator policy.
+				continue
+			}
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "scope", "aicode_scope_granted":
 				// These describe the current OAuth grant, not operator policy.

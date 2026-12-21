@@ -424,7 +424,15 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "codex":
 		h.RequestCodexToken(c)
 	case "antigravity":
+		if target, okTarget := oauthSessionTargetFromContext(c); okTarget && target.AuthID != "" && h.authManager != nil {
+			if existing, okAuth := h.authManager.GetByID(target.AuthID); okAuth && coreauth.IsAntigravityCLIAuth(existing) {
+				h.requestAntigravityCLIToken(c)
+				return
+			}
+		}
 		h.requestAntigravityToken(c, true)
+	case "antigravity-cli":
+		h.requestAntigravityCLIToken(c)
 	case "kimi":
 		h.RequestKimiToken(c)
 	case "kimi-ai":
@@ -510,6 +518,9 @@ func (h *Handler) resolveTargetOAuthProvider(targetAuth *coreauth.Auth) string {
 func (h *Handler) oauthTargetAuthMatches(targetAuth *coreauth.Auth, requestedProvider string) bool {
 	if targetAuth == nil {
 		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(requestedProvider), "antigravity-cli") && coreauth.IsAntigravityCLIAuth(targetAuth) {
+		return true
 	}
 	resolvedTargetProvider := h.resolveTargetOAuthProvider(targetAuth)
 	if h.oauthTargetProviderMatches(resolvedTargetProvider, requestedProvider) {

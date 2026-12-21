@@ -652,6 +652,9 @@ func secretGrantChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
 	}
+	if (IsAntigravityCLIAuth(existing) || IsAntigravityCLIAuth(incoming)) && AuthGrantFingerprint(existing) != AuthGrantFingerprint(incoming) {
+		return true
+	}
 	if authAccessToken(existing) != authAccessToken(incoming) || authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
 		return true
 	}
@@ -2055,6 +2058,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 
 	m.mu.RLock()
 	auth := m.auths[id].Clone()
+	if IsAntigravityCLIAuth(auth) {
+		m.mu.RUnlock()
+		return nil, errors.New("antigravity cli credential does not use OAuth token refresh")
+	}
 	pendingJob := m.refreshJobs[id]
 	isJobPending := auth != nil && pendingJob != nil && auth.NextRefreshAfter.Equal(pendingJob.pendingUntil)
 	var exec ProviderExecutor

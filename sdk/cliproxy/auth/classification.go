@@ -15,6 +15,8 @@ const (
 
 	AttributeAPIKey                      = "api_key"
 	AttributeAuthKind                    = "auth_kind"
+	AttributeAntigravityAuthMode         = "auth_mode"
+	AntigravityAuthModeCLI               = "cli"
 	AttributeCodexAlphaSearch            = "codex_alpha_search"
 	AttributeCodexDisableCloaking        = "codex_disable_cloaking"
 	AttributeCodexDisableImageGeneration = "codex_disable_image_generation"
@@ -79,6 +81,18 @@ func (a *Auth) AuthSourceKind() string {
 		return AuthSourceFile
 	}
 	return ""
+}
+
+// IsAntigravityCLIAuth reports whether auth is a CLI-backed Antigravity quota
+// credential (no OAuth tokens; quota is read from the official `agy` CLI).
+func IsAntigravityCLIAuth(a *Auth) bool {
+	if a == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(authMetadataString(a, AttributeAntigravityAuthMode)), AntigravityAuthModeCLI)
 }
 
 // NormalizeAuthKind maps kind spellings to AuthKindAPIKey or AuthKindOAuth, else "".
