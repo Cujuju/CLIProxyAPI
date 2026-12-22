@@ -82,7 +82,7 @@ func TestRedeemSelectedGrantIgnoresProviderDefault(t *testing.T) {
 	}
 }
 
-func TestSelectedGrantNeverFallsBackWhenUnavailableOrUnknown(t *testing.T) {
+func TestSelectedGrantNeverFallsBackWhenUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name, path string
 		value      any
@@ -90,7 +90,6 @@ func TestSelectedGrantNeverFallsBackWhenUnavailableOrUnknown(t *testing.T) {
 		{"spent", "resets_left", 0}, {"paused", "paused", true}, {"unusable", "usable_now", false},
 		{"expired", "ends_at", "2026-01-01T00:00:00Z"}, {"bad expiry", "ends_at", "invalid"},
 		{"not started", "starts_at", "2027-01-01T00:00:00Z"}, {"missing", "id", "another"},
-		{"unknown scope", "clears", []string{"new_meter"}}, {"ambiguous scope", "gives_back_weekly", false},
 		{"blocked", "unavailable_reason", "blocked_seven_day"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,6 +103,22 @@ func TestSelectedGrantNeverFallsBackWhenUnavailableOrUnknown(t *testing.T) {
 				t.Fatalf("code = %q, error = %v, claims = %+v", code, errRedeem, *claims)
 			}
 		})
+	}
+}
+
+func TestGrantScopeNamesTheModelOrGeneral(t *testing.T) {
+	for _, tc := range []struct {
+		want   string
+		clears []string
+	}{
+		{"general", []string{"five_hour", "seven_day", "seven_day_overage_included", "seven_day_oauth_apps", "seven_day_cowork"}},
+		{"fable", []string{"five_hour", "seven_day_overage_included", "new_meter"}},
+		{"opus", []string{"seven_day_opus"}},
+		{"general", []string{"new_meter"}},
+	} {
+		if got := (grant{Clears: tc.clears}).scope(); got != tc.want {
+			t.Errorf("scope(%v) = %q, want %q", tc.clears, got, tc.want)
+		}
 	}
 }
 

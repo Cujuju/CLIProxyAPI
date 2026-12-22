@@ -44,23 +44,24 @@ func (g grant) usable(now time.Time) bool {
 		(g.StartsAt == "" || (errStart == nil && !startsAt.After(now))) && (g.EndsAt == "" || validExpiry)
 }
 
-// scope uses restoration semantics; both known scopes report upstream type "full".
+// modelLimits maps each model's weekly limit key to the model's name.
+var modelLimits = map[string]string{
+	"seven_day_overage_included": "fable",
+	"seven_day_opus":             "opus",
+	"seven_day_sonnet":           "sonnet",
+	"seven_day_haiku":            "haiku",
+}
+
+// scope names the grant: a model when it clears that model's weekly limit but not the account's.
 func (g grant) scope() string {
-	for _, key := range g.Clears {
-		if key != "five_hour" && key != "seven_day" && key != "seven_day_overage_included" {
-			return "unknown"
+	if !slices.Contains(g.Clears, "seven_day") {
+		for _, key := range g.Clears {
+			if model, ok := modelLimits[key]; ok {
+				return model
+			}
 		}
 	}
-	if g.GivesBackWeekly == nil {
-		return "unknown"
-	}
-	if slices.Contains(g.Clears, "seven_day") && slices.Contains(g.Clears, "seven_day_overage_included") && !*g.GivesBackWeekly {
-		return "general"
-	}
-	if !slices.Contains(g.Clears, "seven_day") && slices.Contains(g.Clears, "seven_day_overage_included") && *g.GivesBackWeekly {
-		return "fable"
-	}
-	return "unknown"
+	return "general"
 }
 
 func parseGrant(raw ojson.Result) grant {
@@ -207,7 +208,7 @@ func (p *Poller) RedeemResetCredit(ctx context.Context, auth *coreauth.Auth, gra
 		selected = ""
 		if state.credits != nil {
 			for _, grant := range state.credits.Grants {
-				if grant.ID == grantID && grant.Applicable > 0 && grant.Scope != "unknown" {
+				if grant.ID == grantID && grant.Applicable > 0 {
 					selected = grant.ID
 				}
 			}

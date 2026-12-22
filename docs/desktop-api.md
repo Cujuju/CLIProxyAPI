@@ -305,13 +305,13 @@ Spends one of a Codex or Claude account's rate-limit reset credits. Body
   Claude Code's `/usage` does. Needs the login's `organization_uuid`.
 
 When `grant_id` is supplied, the fresh lookup validates that exact grant instead of picking the default.
-Missing, spent, expired, paused, blocked or unknown-scope selections return `no_credit` without claiming another grant.
+Missing, spent, expired, paused or blocked selections return `no_credit` without claiming another grant.
 The app always supplies an explicit Claude grant ID.
 
 Claude `reset_credits.grants` lists held, unexpired grants with `id`, `label`, `scope`, `available`, `applicable`,
 nullable `expires_at`, `clears`, nullable `gives_back_weekly` and nullable `unavailable_reason`.
-Scope is `fable`, `general` or `unknown`, determined from restoration semantics, never campaign IDs or upstream `type`.
-Both known scopes currently report upstream `type: "full"`. Codex and older saved lookups omit `grants`.
+Scope is a display name: the model (e.g. `fable`) when `clears` has its weekly limit but not `seven_day`, else `general`.
+It never affects redemption. Codex and older saved lookups omit `grants`.
 The existing total counts and expiry list remain available. Grant changes are persisted even when totals stay the same.
 
 Each call sends a fresh request id, so it spends at most one credit.
