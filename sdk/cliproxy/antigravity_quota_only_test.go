@@ -267,6 +267,41 @@ func TestAntigravityQuotaOnlyBackgroundSchedule(t *testing.T) {
 	}
 }
 
+func TestAntigravityQuotaOnlyPollsFasterWhileInUse(t *testing.T) {
+	now := time.Date(2026, 12, 26, 19, 0, 0, 0, time.UTC)
+	oldClock := antigravityNowFunc
+	antigravityNowFunc = func() time.Time { return now }
+	t.Cleanup(func() { antigravityNowFunc = oldClock })
+	remaining := 1.0
+	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
+		return []sdkauth.AntigravityQuotaBucket{{ID: "3p-5h", Window: sdkauth.AntigravityQuotaWindowFiveHour, RemainingFraction: remaining}}, nil
+	})
+	svc := &Service{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}
+	if _, err := svc.coreManager.Register(t.Context(), antigravityTestAuth("in-use", "https://unused.invalid")); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(step string, fraction float64, want time.Duration) {
+		t.Helper()
+		remaining = fraction
+		svc.refreshAntigravityModels(t.Context())
+		next := antigravityCLIQuota.next()
+		if got := next.Sub(now); got != want {
+			t.Fatalf("%s: next run in %s, want %s", step, got, want)
+		}
+		now = next
+	}
+
+	poll("first reading", 1, antigravityCLIQuotaInterval)
+	poll("unused", 1, antigravityCLIQuotaInterval)
+	poll("use seen", 0.4, antigravityCLIQuotaActiveInterval)
+	// Usage can hold still between model turns, so one quiet reading keeps the fast pace.
+	for quiet := antigravityCLIQuotaActiveInterval; quiet < antigravityCLIQuotaActiveHold; quiet += antigravityCLIQuotaActiveInterval {
+		poll("quiet "+quiet.String(), 0.4, antigravityCLIQuotaActiveInterval)
+	}
+	poll("hold over", 0.4, antigravityCLIQuotaInterval)
+	poll("reset", 1, antigravityCLIQuotaInterval)
+}
+
 func TestAntigravityQuotaOnlyLookupErrorNamesCLI(t *testing.T) {
 	quotaOnlyTestSetup(t, func(context.Context) ([]sdkauth.AntigravityQuotaBucket, error) {
 		return nil, errors.New("antigravity cli not found")
