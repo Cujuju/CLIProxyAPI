@@ -66,6 +66,20 @@ func TestParseAntigravityCLIQuotaFractions(t *testing.T) {
 	}
 }
 
+func TestParseAntigravityCLIQuotaSkipsDisabledBuckets(t *testing.T) {
+	// Captured 2026-12-26, trimmed: a spent weekly limit disables the 5-hour one, which keeps a stale fraction.
+	const output = `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
+		{"id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-26T22:43:55Z"},
+		{"id":"gemini-5h","window":"5h","disabled":true,"remaining_fraction":0.7623056769371033}]}]}}}`
+	buckets, err := ParseAntigravityCLIQuota([]byte(output))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(buckets) != 1 || buckets[0].ID != "gemini-weekly" || buckets[0].RemainingFraction != 0 {
+		t.Fatalf("buckets = %+v, want only exhausted gemini-weekly", buckets)
+	}
+}
+
 func TestParseAntigravityCLIQuotaRejects(t *testing.T) {
 	for name, output := range map[string]string{
 		"invalid JSON":  `not json`,

@@ -489,7 +489,9 @@ func ParseAntigravityCLIQuota(data []byte) ([]AntigravityQuotaBucket, error) {
 		for _, item := range group.Get("buckets").Array() {
 			id := NormalizeAntigravityModelID(item.Get("id").Str)
 			window := item.Get("window").Str
-			if id == "" || (window != AntigravityQuotaWindowFiveHour && window != AntigravityQuotaWindowWeekly) {
+			// A disabled limit does not apply now, though the CLI still sends its last fraction.
+			if id == "" || item.Get("disabled").Type == ojson.True ||
+				(window != AntigravityQuotaWindowFiveHour && window != AntigravityQuotaWindowWeekly) {
 				continue
 			}
 			if _, exists := seen[id]; exists {

@@ -268,8 +268,10 @@ login. Antigravity credentials stay listed for quota only. Quota comes from the
 official CLI, `agy -p /usage --output-format json` (`agy` on the proxy's
 PATH), which starts no model turn. The CLI reports only the account it is signed
 into, so exactly one enabled Antigravity OAuth credential must exist; with more,
-every one gets an error and nothing is recorded. The proxy refreshes it every 5
-minutes, with backoff after failures, and on each `POST /usage/refresh`. Runs
+every one gets an error and nothing is recorded. A limit the CLI marks
+`disabled` is left out. The proxy refreshes it every 5 minutes, every minute
+until 5 minutes after quota last dropped, with backoff after failures, and on
+each `POST /usage/refresh`. Runs
 happen off every request path at below-normal CPU priority. `GET
 /usage/windows` and model requests never wait on a run. `POST /usage/refresh`
 waits for one (about 3s, alongside the other lookups); arriving during a run,

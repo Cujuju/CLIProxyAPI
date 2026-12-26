@@ -21,6 +21,12 @@ const (
 	// antigravityCLIQuotaInterval spaces background CLI runs. A run takes about
 	// 3s, starts no model turn and runs off every request path.
 	antigravityCLIQuotaInterval = 5 * time.Minute
+	// antigravityCLIQuotaActiveInterval spaces runs while quota is being used: a
+	// 5-hour limit can be spent within minutes.
+	antigravityCLIQuotaActiveInterval = time.Minute
+	// antigravityCLIQuotaActiveHold keeps that pace after the last drop, since
+	// quota can hold still between model turns.
+	antigravityCLIQuotaActiveHold = 5 * time.Minute
 )
 
 var (
@@ -44,6 +50,9 @@ type antigravityCLIQuotaSchedule struct {
 	mu      sync.Mutex                // guards the fields below
 	nextRun time.Time
 	failure antigravityFailureState
+	// remaining is the latest successful reading by bucket ID.
+	remaining   map[string]float64
+	activeUntil time.Time
 }
 
 // antigravityCLIQuotaResult is the outcome of the latest CLI run.
@@ -191,18 +200,30 @@ func (s *Service) refreshAntigravityCLIQuota(ctx context.Context) (string, error
 		email:      targetEmail,
 		err:        err,
 	}
-	antigravityCLIQuota.finish(finishedAt, err == nil)
+	antigravityCLIQuota.finish(finishedAt, buckets, err == nil)
 	return auth.ID, err
 }
 
-// finish schedules the next run: the CLI interval after success, the shared
-// transient backoff after failure.
-func (q *antigravityCLIQuotaSchedule) finish(now time.Time, ok bool) {
+// finish schedules the next run: the CLI interval after success, shorter while
+// quota is dropping, and the shared transient backoff after failure.
+func (q *antigravityCLIQuotaSchedule) finish(now time.Time, buckets []sdkauth.AntigravityQuotaBucket, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ok {
 		q.failure = antigravityFailureState{}
-		q.nextRun = now.Add(antigravityCLIQuotaInterval)
+		remaining := make(map[string]float64, len(buckets))
+		for _, bucket := range buckets {
+			remaining[bucket.ID] = bucket.RemainingFraction
+			if before, seen := q.remaining[bucket.ID]; seen && bucket.RemainingFraction < before {
+				q.activeUntil = now.Add(antigravityCLIQuotaActiveHold)
+			}
+		}
+		q.remaining = remaining
+		interval := antigravityCLIQuotaInterval
+		if now.Before(q.activeUntil) {
+			interval = antigravityCLIQuotaActiveInterval
+		}
+		q.nextRun = now.Add(interval)
 		return
 	}
 	q.failure = nextAntigravityFailure(q.failure, now, rand.Int64N)
