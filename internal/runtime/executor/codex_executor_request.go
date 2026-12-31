@@ -30,7 +30,7 @@ import (
 )
 
 // CodexClientVersion is the Codex release the proxy presents to chatgpt.com.
-const CodexClientVersion = "0.154.0"
+const CodexClientVersion = "0.180.0"
 
 const (
 	codexUserAgent             = "codex-tui/" + CodexClientVersion + " (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; " + CodexClientVersion + ")"
