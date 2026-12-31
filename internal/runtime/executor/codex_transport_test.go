@@ -153,8 +153,8 @@ func TestCodexObservedTransportMatrix(t *testing.T) {
 				if scenario.downstreamWS {
 					downstream = "websocket"
 				}
-				if r.DownstreamTransport != downstream || r.UpstreamTransport != scenario.upstream || r.TransportFallbackReason != scenario.reason {
-					t.Fatalf("transport = %q / %q / %q, want %q / %q / %q", r.DownstreamTransport, r.UpstreamTransport, r.TransportFallbackReason, downstream, scenario.upstream, scenario.reason)
+				if r.DownstreamTransport != downstream || r.UpstreamTransports != scenario.upstream || r.TransportFallbackReason != scenario.reason {
+					t.Fatalf("transport = %q / %q / %q, want %q / %q / %q", r.DownstreamTransport, r.UpstreamTransports, r.TransportFallbackReason, downstream, scenario.upstream, scenario.reason)
 				}
 				wantFailure := scenario.httpFailure || scenario.reject == 401 || (scenario.reject == 426 && scenario.downstreamWS)
 				if r.Failed != wantFailure {
@@ -213,7 +213,7 @@ func TestCodexTransportReusedSessionAndCancellation(t *testing.T) {
 		t.Fatalf("records=%d handshakes=%d", len(records), handshakes.Load())
 	}
 	for i, r := range records {
-		if r.UpstreamTransport != "websocket" || r.DownstreamTransport != "http" || r.TransportFallbackReason != "" || r.Failed {
+		if r.UpstreamTransports != "websocket" || r.DownstreamTransport != "http" || r.TransportFallbackReason != "" || r.Failed {
 			t.Fatalf("attempt %d = %+v", i, r)
 		}
 		if i > 0 && records[i-1].RequestID == r.RequestID {
@@ -291,7 +291,7 @@ func TestCodexTransportDuplexPartialSuccessor(t *testing.T) {
 				t.Fatalf("records=%d, want first and partial successor: %+v", len(records), records)
 			}
 			for i, r := range records {
-				if r.DownstreamTransport != "websocket" || r.UpstreamTransport != "websocket" || r.TransportFallbackReason != "" || r.Failed != (credentialFailure || i == 1) {
+				if r.DownstreamTransport != "websocket" || r.UpstreamTransports != "websocket" || r.TransportFallbackReason != "" || r.Failed != (credentialFailure || i == 1) {
 					t.Fatalf("attempt %d=%+v", i, r)
 				}
 				if credentialFailure && r.Fail.StatusCode != 429 {

@@ -224,7 +224,7 @@ func desktopEventFromRecord(record coreusage.Record) desktopRequestEvent {
 		UserAgent: record.UserAgent, Provider: record.Provider, Model: record.Model, Alias: record.Alias, AuthID: record.AuthID, AuthIndex: record.AuthIndex,
 		ReasoningEffort: record.ReasoningEffort, ParentSessionID: record.ParentSessionID,
 		SessionKind:         record.SessionKind,
-		DownstreamTransport: record.DownstreamTransport, UpstreamTransport: record.UpstreamTransport, TransportFallbackReason: record.TransportFallbackReason,
+		DownstreamTransport: record.DownstreamTransport, UpstreamTransport: record.UpstreamTransports, TransportFallbackReason: record.TransportFallbackReason,
 		Stream: record.Stream, Failed: record.Failed, StatusCode: record.StatusCode,
 		RateLimitHeaders: coreauth.RateLimitHeaders(record.ResponseHeaders),
 		LatencyMs:        record.Latency.Milliseconds(), TTFTMs: record.TTFT.Milliseconds(),

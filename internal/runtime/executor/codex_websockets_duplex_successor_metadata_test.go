@@ -198,7 +198,7 @@ func TestCodexDuplexAutomaticSuccessorMetadata(t *testing.T) {
 				t.Fatalf("transport records = %d, want %d", len(records), wantRecords)
 			}
 			for _, record := range records {
-				if record.DownstreamTransport != "websocket" || record.UpstreamTransport != "websocket" || record.TransportFallbackReason != "" || record.Failed {
+				if record.DownstreamTransport != "websocket" || record.UpstreamTransports != "websocket" || record.TransportFallbackReason != "" || record.Failed {
 					t.Fatalf("successor transport = %+v", record)
 				}
 			}

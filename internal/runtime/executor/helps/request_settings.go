@@ -10,23 +10,26 @@ import (
 )
 
 func extractRequestSettings(payload []byte, format string) *usage.RequestSettings {
+	return requestSettingsFrom(func(path string) ojson.Result { return ojson.GetBytesNoCopy(payload, path) }, format)
+}
+
+func requestSettingsFrom(get func(string) ojson.Result, format string) *usage.RequestSettings {
 	settings := &usage.RequestSettings{}
-	node := ojson.ParseBytes(payload)
 	var maxTokens ojson.Result
 	switch format {
 	case "claude":
-		switch mode := node.Get("thinking.type").String(); mode {
+		switch mode := get("thinking.type").String(); mode {
 		case "adaptive", "enabled", "disabled":
-			settings.Thinking = mode
+			settings.Thinking = strings.Clone(mode)
 		}
-		if budget := node.Get("thinking.budget_tokens"); budget.Type == ojson.Number {
+		if budget := get("thinking.budget_tokens"); budget.Type == ojson.Number {
 			value := budget.Int()
 			settings.ThinkingBudget = &value
 		}
-		maxTokens = node.Get("max_tokens")
+		maxTokens = get("max_tokens")
 	case "openai", "openai-response", "codex":
-		maxTokens = firstExistingUsageNode(node, "max_completion_tokens", "max_output_tokens", "max_tokens")
-		if firstExistingUsageNode(node, "reasoning.effort", "reasoning_effort").String() == "none" {
+		maxTokens = firstExistingSetting(get, "max_completion_tokens", "max_output_tokens", "max_tokens")
+		if firstExistingSetting(get, "reasoning.effort", "reasoning_effort").String() == "none" {
 			settings.Thinking = "disabled"
 		}
 	}
@@ -38,6 +41,15 @@ func extractRequestSettings(payload []byte, format string) *usage.RequestSetting
 		return nil
 	}
 	return settings
+}
+
+func firstExistingSetting(get func(string) ojson.Result, paths ...string) ojson.Result {
+	for _, path := range paths {
+		if node := get(path); node.Exists() {
+			return node
+		}
+	}
+	return ojson.Result{}
 }
 
 // SetRequestBetas snapshots the final upstream Anthropic beta header.

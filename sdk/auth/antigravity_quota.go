@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	AntigravityQuotaSummaryPath    = "/v1internal:retrieveUserQuotaSummary"
 	AntigravityQuotaWindowFiveHour = "5h"
 	AntigravityQuotaWindowWeekly   = "weekly"
 )

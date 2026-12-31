@@ -4,6 +4,14 @@ import (
 	"context"
 	"net/http"
 	"testing"
+
+	"github.com/gin-gonic/gin"
+)
+
+// A gin upgrade that changes these signatures would otherwise only fail a runtime type assertion.
+var (
+	_ ginValueGetter = (*gin.Context)(nil)
+	_ ginValueSetter = (*gin.Context)(nil)
 )
 
 type homeDispatchTestGinContext struct {
@@ -11,8 +19,9 @@ type homeDispatchTestGinContext struct {
 	query  map[string]string
 }
 
-func (c homeDispatchTestGinContext) Get(key string) (any, bool) {
-	v, ok := c.values[key]
+func (c homeDispatchTestGinContext) Get(key any) (any, bool) {
+	name, _ := key.(string)
+	v, ok := c.values[name]
 	return v, ok
 }
 
@@ -110,4 +119,46 @@ func TestHomeContinuationCallerScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHomeDispatchHeadersForSessionSupersedesGenericSessionHeader(t *testing.T) {
+	t.Run("agy body session overrides superseded generic X-Session-ID without mutating input", func(t *testing.T) {
+		orig := http.Header{
+			"x-session-id": {"gateway-generic-1"},
+			"User-Agent":   {"client"},
+		}
+		got := homeDispatchHeadersForSession(t.Context(), orig, "agy:77c19910-6da4-49b3-8200-4430a60911f6")
+		if got.Get("X-Session-ID") != "agy:77c19910-6da4-49b3-8200-4430a60911f6" {
+			t.Fatalf("X-Session-ID = %q, want agy UUID", got.Get("X-Session-ID"))
+		}
+		if _, stale := got["x-session-id"]; stale {
+			t.Fatalf("stale non-canonical x-session-id remained: %v", got)
+		}
+		if orig["x-session-id"][0] != "gateway-generic-1" {
+			t.Fatalf("original headers mutated: %v", orig)
+		}
+	})
+
+	t.Run("claude body session overrides superseded generic X-Session-ID", func(t *testing.T) {
+		orig := http.Header{"X-Session-ID": {"gateway-generic-2"}}
+		got := homeDispatchHeadersForSession(t.Context(), orig, "claude:sess-abc")
+		if got.Get("X-Session-ID") != "claude:sess-abc" {
+			t.Fatalf("X-Session-ID = %q, want claude:sess-abc", got.Get("X-Session-ID"))
+		}
+	})
+
+	t.Run("preserves X-Session-ID when explicit harness header is present or session is generic", func(t *testing.T) {
+		withAgyHdr := make(http.Header)
+		withAgyHdr.Set("X-Http-Session-Id", "hdr-agy-1")
+		withAgyHdr.Set("X-Session-ID", "gateway-generic-3")
+		if got := homeDispatchHeadersForSession(t.Context(), withAgyHdr, "agy:hdr-agy-1"); got.Get("X-Session-ID") != "gateway-generic-3" {
+			t.Fatalf("unexpected override with X-Http-Session-Id present: %v", got)
+		}
+
+		genericOnly := make(http.Header)
+		genericOnly.Set("X-Session-ID", "gateway-generic-4")
+		if got := homeDispatchHeadersForSession(t.Context(), genericOnly, "header:gateway-generic-4"); got.Get("X-Session-ID") != "gateway-generic-4" {
+			t.Fatalf("unexpected override for generic header session: %v", got)
+		}
+	})
 }

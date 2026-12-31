@@ -19,7 +19,7 @@ func TestTransportObservationsUnknownAndActualDownstream(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		r := NewUsageReporter(usage.WithStream(context.Background(), stream), "codex", "gpt-test", nil)
 		r.executorType = "CodexWebsocketsExecutor"
-		if got := r.buildRecord(usage.Detail{}, false); got.DownstreamTransport != "" || got.UpstreamTransport != "" {
+		if got := r.buildRecord(usage.Detail{}, false); got.DownstreamTransport != "" || got.UpstreamTransports != "" {
 			t.Fatalf("inferred transport from stream/executor: %+v", got)
 		}
 	}
@@ -73,7 +73,7 @@ func TestTransportHTTPIsPayloadNeutralAndFallbackIsIsolated(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	got := fallback.buildRecord(usage.Detail{}, false)
-	if got.UpstreamTransport != "websocket+http" || got.TransportFallbackReason != "websocket_upgrade_426" {
+	if got.UpstreamTransports != "websocket+http" || got.TransportFallbackReason != "websocket_upgrade_426" {
 		t.Fatalf("fallback = %+v", got)
 	}
 	if ws.transportSnapshot().upstream != "websocket" {
@@ -109,7 +109,7 @@ func TestTransportObservationsConcurrentAndSnapshots(t *testing.T) {
 	group.Wait()
 	got := r.buildRecord(usage.Detail{}, true)
 	r.ObserveUpstreamTransport("unsupported")
-	if got.UpstreamTransport != "websocket+http" || got.TransportFallbackReason != "" {
+	if got.UpstreamTransports != "websocket+http" || got.TransportFallbackReason != "" {
 		t.Fatalf("snapshot = %+v", got)
 	}
 }
