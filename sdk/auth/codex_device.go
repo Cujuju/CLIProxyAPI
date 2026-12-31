@@ -53,7 +53,7 @@ func (a *CodexAuthenticator) loginWithDeviceFlow(ctx context.Context, cfg *confi
 	if err != nil {
 		return nil, err
 	}
-	return a.buildAuthRecord(authSvc, authBundle)
+	return a.finishLogin(authSvc, authBundle)
 }
 
 func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundle *codex.CodexAuthBundle) (*coreauth.Auth, error) {
@@ -91,11 +91,6 @@ func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundl
 		"plan_type": planType,
 	}
 
-	fmt.Println("Codex authentication successful")
-	if authBundle.APIKey != "" {
-		fmt.Println("Codex API key obtained and stored")
-	}
-
 	return &coreauth.Auth{
 		ID:       fileName,
 		Provider: a.Provider(),
@@ -106,4 +101,17 @@ func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundl
 			"plan_type": planType,
 		},
 	}, nil
+}
+
+func (a *CodexAuthenticator) finishLogin(svc *codex.CodexAuth, authBundle *codex.CodexAuthBundle) (*coreauth.Auth, error) {
+	record, err := a.buildAuthRecord(svc, authBundle)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Println("Codex authentication successful")
+	if authBundle.APIKey != "" {
+		fmt.Println("Codex API key obtained and stored")
+	}
+
+	return record, nil
 }

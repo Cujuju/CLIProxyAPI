@@ -114,7 +114,7 @@ func TestDesktopEventEffectiveMetadata(t *testing.T) {
 			record.ReasoningEffort = "high"
 			record.ParentSessionID = "codex:parent"
 			record.DownstreamTransport = "websocket"
-			record.UpstreamTransport = "websocket+http"
+			record.UpstreamTransports = "websocket+http"
 			record.TransportFallbackReason = "websocket_upgrade_426"
 		}
 		data, err := json.Marshal(desktopEventFromRecord(record))
@@ -127,7 +127,7 @@ func TestDesktopEventEffectiveMetadata(t *testing.T) {
 		}
 		for key, expected := range map[string]string{
 			"reasoning_effort": record.ReasoningEffort, "parent_session_id": record.ParentSessionID,
-			"downstream_transport": record.DownstreamTransport, "upstream_transport": record.UpstreamTransport,
+			"downstream_transport": record.DownstreamTransport, "upstream_transport": record.UpstreamTransports,
 			"transport_fallback_reason": record.TransportFallbackReason,
 		} {
 			value, exists := fields[key]

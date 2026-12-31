@@ -32,6 +32,7 @@ auths/*
 
 # Documentation
 docs/*
+!docs/codex-persistent.md
 !docs/management-api-v8.md
 !docs/desktop-api.md
 !docs/websocket-tunnel.md

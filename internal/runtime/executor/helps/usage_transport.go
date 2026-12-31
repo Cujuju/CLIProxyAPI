@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpfetch"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -115,7 +116,7 @@ func observeStatusCode(ctx context.Context, status int) {
 
 // DoHTTP observes the actual HTTP call without changing its client, transport,
 // headers, body, response, or cancellation semantics.
-func DoHTTP(client *http.Client, req *http.Request) (*http.Response, error) {
+func DoHTTP(client httpfetch.Doer, req *http.Request) (*http.Response, error) {
 	transportReporter(req.Context()).ObserveUpstreamTransport("http")
 	response, err := client.Do(req)
 	observeStatus(req.Context(), response)
